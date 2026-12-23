@@ -115,6 +115,7 @@ class DataConfig:
     num_workers: int = 4
     frameskip: int = 1
     split: str = "train"
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

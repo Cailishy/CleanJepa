@@ -12,6 +12,7 @@ inside constructors and loaders so core CleanJepa stays torch-only.
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -448,6 +449,7 @@ class HDF5VideoClipDataset(Dataset):
         self.transform = transform
         self.return_labels = bool(return_labels)
         self._file: Any = None
+        self._pid: int | None = None
 
         span = (self.num_frames - 1) * self.frameskip
         with h5py.File(self.path, "r") as f:
@@ -455,14 +457,13 @@ class HDF5VideoClipDataset(Dataset):
             ep_key = "episode_idx" if "episode_idx" in f else ("ep_idx" if "ep_idx" in f else None)
             if ep_key is not None:
                 ep = f[ep_key][:]
-                self.all_episodes = np.unique(ep)
                 idx = np.arange(max(0, total - span))
-                ok = ep[idx + span] == ep[idx]
+                ok_all = ep[idx + span] == ep[idx]
                 if "step_idx" in f:
                     step = f["step_idx"][:]
-                    ok &= step[idx + span] == step[idx] + span
-                if episodes is not None:
-                    ok &= np.isin(ep[idx], np.asarray(list(episodes)))
+                    ok_all &= step[idx + span] == step[idx] + span
+                self.all_episodes = np.unique(ep[idx[ok_all]])
+                ok = ok_all & np.isin(ep[idx], np.asarray(list(episodes))) if episodes is not None else ok_all
                 self.indices = idx[ok]
                 self.window_episodes = ep[self.indices]
             else:
@@ -483,11 +484,13 @@ class HDF5VideoClipDataset(Dataset):
                 self._labels = None
 
     def _open(self) -> Any:
-        if self._file is None:
+        pid = os.getpid()
+        if self._file is None or self._pid != pid:
             import h5py
             import hdf5plugin  # noqa: F401
 
             self._file = h5py.File(self.path, "r")
+            self._pid = pid
         return self._file
 
     def __len__(self) -> int:
@@ -512,7 +515,7 @@ class HDF5VideoClipDataset(Dataset):
         return clip
 
     def __getstate__(self) -> dict[str, Any]:
-        return {**self.__dict__, "_file": None}
+        return {**self.__dict__, "_file": None, "_pid": None}
 
 
 class SyntheticVideoDataset(Dataset):

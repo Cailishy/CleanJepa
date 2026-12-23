@@ -539,6 +539,9 @@ def _as_data_mapping(
     return mapped
 
 
+_SPLIT_DIR_NAMES = frozenset({"train", "val", "valid", "validation", "test", "eval"})
+
+
 def _resolve_imagefolder_root(path: str | Path, split: str | None) -> Path:
     base = Path(path)
     if split:
@@ -549,6 +552,17 @@ def _resolve_imagefolder_root(path: str | Path, split: str | None) -> Path:
             )
             if has_subdirs:
                 return candidate
+            raise FileNotFoundError(
+                f"ImageFolder split directory {candidate} has no class subdirectories."
+            )
+        if base.is_dir():
+            for child in base.iterdir():
+                if child.is_dir() and child.name.lower() in _SPLIT_DIR_NAMES:
+                    if any(p.is_dir() and not p.name.startswith(".") for p in child.iterdir()):
+                        raise FileNotFoundError(
+                            f"ImageFolder split {split!r} not found under {base} "
+                            f"(found split directory {child.name!r})."
+                        )
     return base
 
 

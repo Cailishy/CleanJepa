@@ -125,8 +125,15 @@ def _encoder_weights_digest(encoder: torch.nn.Module) -> str:
     """
     digest = hashlib.sha256()
     for name, tensor in (*encoder.named_parameters(), *encoder.named_buffers()):
-        arr = tensor.detach().cpu().contiguous().numpy()
-        digest.update(f"{name}:{tuple(arr.shape)}:{arr.dtype.str}\n".encode())
+        cpu = tensor.detach().cpu().contiguous()
+        if cpu.dtype == torch.bfloat16:
+            # PyTorch 2.1 predates torch.uint16; int16 preserves the exact 16-bit representation.
+            arr = cpu.view(torch.int16).numpy()
+            dtype_str = "bfloat16"
+        else:
+            arr = cpu.numpy()
+            dtype_str = arr.dtype.str
+        digest.update(f"{name}:{tuple(arr.shape)}:{dtype_str}\n".encode())
         digest.update(arr.tobytes())
     return digest.hexdigest()
 

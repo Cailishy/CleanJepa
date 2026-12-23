@@ -360,3 +360,35 @@ def test_hdf5_pair_dataset_matches_frames_from_other_episodes(tmp_path):
         HDF5PairDataset(path, **kw)  # The helper's file records no square size.
     with pytest.raises(ValueError, match="no per-frame 'state'"):
         HDF5PairDataset(path, pair_key="state", pair_bins=13, **kw)
+
+
+def test_hdf5_frame_reopens_on_pid_change_and_trajectory_skips_short_episodes(monkeypatch, tmp_path):
+    import os
+
+    import h5py
+    import numpy as np
+
+    from cleanjepa.data import HDF5FrameDataset, HDF5TrajectoryDataset
+
+    path = tmp_path / "short_and_long.h5"
+    with h5py.File(path, "w") as f:
+        # Episode 0 has 2 frames (too short for num_steps=4); episode 1 has 6 frames (valid).
+        f["episode_idx"] = np.array([0, 0, 1, 1, 1, 1, 1, 1], dtype=np.int64)
+        f["step_idx"] = np.array([0, 1, 0, 1, 2, 3, 4, 5], dtype=np.int64)
+        f["pixels"] = np.arange(8 * 4 * 4 * 3, dtype=np.uint8).reshape(8, 4, 4, 3)
+        f["action"] = np.zeros((8, 2), dtype=np.float32)
+
+    traj = HDF5TrajectoryDataset(str(path), num_steps=4, frameskip=1, img_size=4)
+    assert traj.all_episodes.tolist() == [1]
+
+    frames = HDF5FrameDataset(str(path))
+    first = frames[0]
+    first_handle = frames._file
+    assert first_handle is not None and frames._pid == os.getpid()
+    fake_pid = os.getpid() + 10_000
+    monkeypatch.setattr(os, "getpid", lambda: fake_pid)
+    second = frames[0]
+    assert frames._file is not first_handle and frames._pid == fake_pid
+    assert torch.equal(first, second)
+    first_handle.close()
+    frames._file.close()

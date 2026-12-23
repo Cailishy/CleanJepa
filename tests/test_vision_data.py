@@ -293,6 +293,20 @@ def test_synthetic_dataset_and_build_image_dataset_factory(
     )
     assert int(direct_ds[0][0][0, 0, 0].item()) == 33
 
+    # Missing split under a split-structured root must raise instead of turning `train/` into a class.
+    missing_split_root = tmp_path / "split_only_train"
+    (missing_split_root / "train" / "cat").mkdir(parents=True)
+    torch.save(torch.zeros((3, 8, 8), dtype=torch.uint8), missing_split_root / "train" / "cat" / "a.pt")
+    with pytest.raises(FileNotFoundError, match="val"):
+        build_image_dataset(DataConfig(source="imagefolder", path=str(missing_split_root), split="val"))
+
+    # DataConfig.extra passes source-specific keys through cleanly.
+    extra_ds = build_image_dataset(
+        DataConfig(source="synthetic", extra={"num_samples": 12, "num_classes": 3, "seed": 2}),
+        img_size=8,
+    )
+    assert len(extra_ds) == 12
+
     # HDF5 source adapter: converts (H, W, C) uint8 -> (C, H, W) uint8 and returns label 0
     class FakeHDF5FrameDataset(Dataset):
         def __init__(self, path: str) -> None:

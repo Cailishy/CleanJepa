@@ -619,3 +619,18 @@ def test_frozen_eyes_cache_atomic_rename_and_partial_cleanup(monkeypatch, tmp_pa
         assert list(cache.glob("*.tmp")) == []
         rebuilt = FrozenFeatureDataset(dataset, cache, key)
         torch.testing.assert_close(rebuilt[0]["features"], expected, atol=1e-6, rtol=0)
+
+
+def test_encoder_weights_digest_handles_bfloat16():
+    from cleanjepa.data.frozen_cache import _encoder_weights_digest
+
+    enc_a = torch.nn.Linear(4, 4).to(torch.bfloat16)
+    enc_b = torch.nn.Linear(4, 4).to(torch.bfloat16)
+    with torch.no_grad():
+        enc_b.weight.copy_(enc_a.weight)
+        enc_b.bias.copy_(enc_a.bias)
+    d_a = _encoder_weights_digest(enc_a)
+    assert len(d_a) == 64 and d_a == _encoder_weights_digest(enc_b)
+    with torch.no_grad():
+        enc_b.weight[0, 0] += 1.0
+    assert _encoder_weights_digest(enc_b) != d_a

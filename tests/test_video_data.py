@@ -438,3 +438,33 @@ def test_video_data_lazy_imports_on_module_load() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_hdf5_video_clip_reopens_on_pid_change_and_filters_short_episodes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+
+    h5py = pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    import numpy as np
+
+    path = tmp_path / "clips.h5"
+    with h5py.File(path, "w") as f:
+        # Episode 0 has 2 frames (too short for num_frames=4); episode 1 has 5 frames.
+        f["episode_idx"] = np.array([0, 0, 1, 1, 1, 1, 1], dtype=np.int64)
+        f["step_idx"] = np.array([0, 1, 0, 1, 2, 3, 4], dtype=np.int64)
+        f["pixels"] = np.arange(7 * 8 * 8 * 3, dtype=np.uint8).reshape(7, 8, 8, 3)
+
+    ds = HDF5VideoClipDataset(path, num_frames=4, frameskip=1, img_size=8)
+    assert ds.all_episodes.tolist() == [1]
+    clip0, _ = ds[0]
+    handle0 = ds._file
+    assert handle0 is not None and ds._pid == os.getpid()
+    fake_pid = os.getpid() + 10_000
+    monkeypatch.setattr(os, "getpid", lambda: fake_pid)
+    clip1, _ = ds[0]
+    assert ds._file is not handle0 and ds._pid == fake_pid
+    assert torch.equal(clip0, clip1)
+    handle0.close()
+    ds._file.close()

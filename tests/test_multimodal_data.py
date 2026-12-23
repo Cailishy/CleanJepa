@@ -386,3 +386,20 @@ def test_synthetic_video_text_dataset_and_factory() -> None:
 
     ids_prompts, mask_prompts = dataset.tokenizer.encode_batch(dataset.class_prompts)
     assert ids_prompts.shape == (3, 8) and mask_prompts.shape == (3, 8)
+
+
+def test_hf_tokenizer_adapter_counts_added_special_tokens() -> None:
+    from cleanjepa.data.multimodal import HFTokenizerAdapter
+
+    class _AddedTokensTokenizer:
+        vocab_size = 100
+        pad_token_id = 100
+
+        def __len__(self) -> int:
+            return 102  # 100 base + 2 added special tokens
+
+        def __call__(self, texts, **kwargs):
+            return {"input_ids": [[1, 101, 100]], "attention_mask": [[1, 1, 0]]}
+
+    adapter = HFTokenizerAdapter(tokenizer=_AddedTokensTokenizer(), max_length=3)
+    assert adapter.vocab_size == 102

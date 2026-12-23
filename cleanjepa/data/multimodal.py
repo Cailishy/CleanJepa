@@ -240,8 +240,19 @@ class HFTokenizerAdapter:
             if eos is not None and hasattr(self._tokenizer, "pad_token"):
                 self._tokenizer.pad_token = eos
         self.pad_token_id = int(getattr(self._tokenizer, "pad_token_id", 0) or 0)
+        try:
+            tok_len: int | None = len(self._tokenizer)
+        except TypeError:
+            tok_len = None
         vocab_attr = getattr(self._tokenizer, "vocab_size", None)
-        self.vocab_size = int(vocab_attr if vocab_attr is not None else len(self._tokenizer))
+        if tok_len is not None and vocab_attr is not None:
+            self.vocab_size = max(int(tok_len), int(vocab_attr))
+        elif tok_len is not None:
+            self.vocab_size = int(tok_len)
+        elif vocab_attr is not None:
+            self.vocab_size = int(vocab_attr)
+        else:
+            raise ValueError("Tokenizer must define either __len__ or vocab_size.")
 
     def encode_batch(self, texts: Sequence[str]) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode `B` strings to `(input_ids, attention_mask)` of shape `(B, L)` int64."""

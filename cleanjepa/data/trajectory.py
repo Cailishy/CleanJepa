@@ -131,7 +131,6 @@ class HDF5TrajectoryDataset(Dataset):
         with h5py.File(path, "r") as f:
             ep_key = "episode_idx" if "episode_idx" in f else "ep_idx"
             ep = f[ep_key][:]
-            self.all_episodes = np.unique(ep)
             step = f["step_idx"][:]
             actions = f["action"][:]
             valid = actions[~np.isnan(actions).any(axis=-1)]
@@ -143,9 +142,9 @@ class HDF5TrajectoryDataset(Dataset):
             # Ensure all num_steps action blocks [start + t*frameskip : start + (t+1)*frameskip] stay within the episode.
             span = num_steps * frameskip - 1
             idx = np.arange(max(0, len(ep) - span))
-            ok = (ep[idx + span] == ep[idx]) & (step[idx + span] == step[idx] + span)
-            if episodes is not None:
-                ok &= np.isin(ep[idx], np.asarray(list(episodes)))
+            ok_all = (ep[idx + span] == ep[idx]) & (step[idx + span] == step[idx] + span)
+            self.all_episodes = np.unique(ep[idx[ok_all]])
+            ok = ok_all & np.isin(ep[idx], np.asarray(list(episodes))) if episodes is not None else ok_all
             self.indices = idx[ok]
             if len(self.indices) == 0:
                 raise ValueError(f"{path} has no episode with {num_steps * frameskip} consecutive steps")
