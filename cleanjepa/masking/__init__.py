@@ -131,6 +131,17 @@ def _build_multiblock_3d(cfg: Mapping[str, object]) -> MultiBlock3DMasker:
 
     fixed_ctx = cfg.get("fixed_context_len")
     fixed_tgt = cfg.get("fixed_target_len")
+    groups = cfg.get("groups")
+    if groups is not None:
+        if not isinstance(groups, (list, tuple)):
+            raise TypeError(f"multiblock_3d groups must be a list of mappings, got {groups!r}.")
+        return MultiBlock3DMasker(
+            grid_size=grid_size,
+            fixed_context_len=None if fixed_ctx is None else int(fixed_ctx),
+            fixed_target_len=None if fixed_tgt is None else int(fixed_tgt),
+            groups=groups,
+        )
+
     return MultiBlock3DMasker(
         grid_size=grid_size,
         num_targets=int(cfg.get("num_targets", 8)),

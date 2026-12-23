@@ -1,0 +1,77 @@
+# V-JEPA ViT-L/16 two-group architecture preset (Bardes et al., 2024)
+# Two-group masking and ViT-L/16 architecture with local training schedule, not full reproduction.
+encoder:
+  name: video_vit
+  num_frames: 16
+  tubelet_size: 2
+  img_size: 224
+  patch_size: 16
+  embed_dim: 1024
+  depth: 24
+  heads: 16
+  extra:
+    pos_embed_type: sincos
+    uniform_power: true
+    norm_eps: 1.0e-6
+
+predictor:
+  name: masked
+  embed_dim: 1024
+  pred_dim: 384
+  depth: 12
+  heads: 16
+  num_tokens: 1568
+  num_mask_tokens: 2
+  zero_init_mask_tokens: true
+  extra:
+    norm_eps: 1.0e-6
+
+masking:
+  name: multiblock_3d
+  extra:
+    random_crop: true
+    groups:
+      - num_blocks: 8
+        spatial_scale: [0.15, 0.15]
+        temporal_scale: [1.0, 1.0]
+        aspect_ratio: [0.75, 1.5]
+      - num_blocks: 2
+        spatial_scale: [0.7, 0.7]
+        temporal_scale: [1.0, 1.0]
+        aspect_ratio: [0.75, 1.5]
+
+objective:
+  name: ema
+  weight: 1.0
+  ema_start: 0.998
+  ema_end: 1.0
+
+optim:
+  optimizer: adamw
+  lr: 6.25e-4
+  min_lr: 1.0e-6
+  weight_decay: 0.04
+  weight_decay_end: 0.4
+  warmup_epochs: 12
+  betas: [0.9, 0.95]
+  grad_clip: 1.0
+  schedule: cosine
+
+data:
+  source: video_folder
+  batch_size: 64
+  num_workers: 8
+  frameskip: 1
+  split: train
+
+system:
+  amp: bf16
+  compile: false
+  seed: 234
+  device: auto
+
+epochs: 100
+save_dir: runs/vjepa_vit_l_groups
+log_every: 50
+eval_every: 1
+keep_last: 0

@@ -15,6 +15,7 @@ are strictly disjoint for every sample in the batch.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 
 import torch
 
@@ -41,14 +42,27 @@ def _parse_grid_3d(grid_size: tuple[int, int, int]) -> tuple[int, int, int]:
 
 
 def _validate_range(
-    name: str, bounds: tuple[float, float], *, upper: float | None = None
+    name: str, bounds: object, *, upper: float | None = None
 ) -> tuple[float, float]:
-    if len(bounds) != 2:
+    if not isinstance(bounds, (tuple, list)) or len(bounds) != 2:
         raise ValueError(f"{name} must be a 2-tuple (min, max), got {bounds!r}.")
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in bounds):
+        raise ValueError(f"Invalid {name}={bounds!r}.")
     lo, hi = float(bounds[0]), float(bounds[1])
-    if lo <= 0.0 or lo > hi or (upper is not None and hi > upper):
+    if (
+        not (math.isfinite(lo) and math.isfinite(hi))
+        or lo <= 0.0
+        or lo > hi
+        or (upper is not None and hi > upper)
+    ):
         raise ValueError(f"Invalid {name}={bounds!r}.")
     return lo, hi
+
+
+def _parse_positive_int(name: str, val: object) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        raise ValueError(f"{name} must be an int >= 1, got {val!r}.")
+    return int(val)
 
 
 def _rand_scalar(gen: torch.Generator | None) -> float:
@@ -419,26 +433,97 @@ def _place_blocks_3d_union_batch(
     return mask
 
 
+_MAX_GROUP_RETRIES = 64
+
+
+class _MaskGroup3D:
+    __slots__ = ("num_blocks", "spatial_scale", "temporal_scale", "aspect_ratio")
+
+    def __init__(
+        self,
+        *,
+        num_blocks: object,
+        spatial_scale: object,
+        temporal_scale: object = (1.0, 1.0),
+        aspect_ratio: object = (0.75, 1.5),
+    ) -> None:
+        self.num_blocks = _parse_positive_int("num_blocks", num_blocks)
+        self.spatial_scale = _validate_range("spatial_scale", spatial_scale, upper=1.0)
+        self.temporal_scale = _validate_range("temporal_scale", temporal_scale, upper=1.0)
+        self.aspect_ratio = _validate_range("aspect_ratio", aspect_ratio)
+
+
+def _truncate_mask_indices(mask: torch.Tensor, keep: int) -> torch.Tensor:
+    """Return the first `keep` True positions per row of `mask` `(B, N)` in ascending order."""
+    keep_mask = mask & (mask.cumsum(dim=1) <= keep)
+    return keep_mask.nonzero(as_tuple=False)[:, 1].reshape(mask.size(0), keep)
+
+
+def _sample_group_3d(
+    batch_size: int,
+    group: _MaskGroup3D,
+    grid: tuple[int, int, int],
+    gen: torch.Generator | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sample one batch-aligned `(ctx_idx, tgt_idx)` pair on CPU for a 3D mask group."""
+    t_grid, h_grid, w_grid = grid
+    num_tokens = t_grid * h_grid * w_grid
+
+    rt, rs, ra = _rand_scalar(gen), _rand_scalar(gen), _rand_scalar(gen)
+    t_lo, t_hi = group.temporal_scale
+    s_lo, s_hi = group.spatial_scale
+    a_lo, a_hi = group.aspect_ratio
+    bt = min(t_grid, max(1, int(t_grid * (t_lo + rt * (t_hi - t_lo)))))
+    area = int(h_grid * w_grid * (s_lo + rs * (s_hi - s_lo)))
+    ratio = a_lo + ra * (a_hi - a_lo)
+    bh = min(h_grid, max(1, round(math.sqrt(area * ratio))))
+    bw = min(w_grid, max(1, round(math.sqrt(area / ratio))))
+    if bt == t_grid and bh == h_grid and bw == w_grid:
+        raise ValueError(f"Sampled 3D block ({bt}, {bh}, {bw}) covers the entire {grid} grid.")
+
+    masked = _place_blocks_3d_union_batch(
+        batch_size, group.num_blocks, t_grid, h_grid, w_grid, bt, bh, bw, gen
+    )
+    ctx_counts = (~masked).sum(dim=1)
+    for _ in range(_MAX_GROUP_RETRIES):
+        empty = (ctx_counts == 0).nonzero(as_tuple=False).squeeze(1)
+        if empty.numel() == 0:
+            break
+        cand = _place_blocks_3d_union_batch(
+            int(empty.numel()), group.num_blocks, t_grid, h_grid, w_grid, bt, bh, bw, gen
+        )
+        masked[empty] = cand
+        ctx_counts[empty] = (~cand).sum(dim=1)
+
+    if (ctx_counts < 1).any():
+        raise ValueError(
+            f"{group.num_blocks} blocks of size ({bt}, {bh}, {bw}) covered all context tokens "
+            f"on {grid} grid."
+        )
+
+    min_ctx = int(ctx_counts.min().item())
+    min_tgt = int((num_tokens - ctx_counts).min().item())
+    return _truncate_mask_indices(~masked, min_ctx), _truncate_mask_indices(masked, min_tgt)
+
+
 class MultiBlock3DMasker:
     """V-JEPA 3D tubelet multi-block mask sampler.
 
-    Places `num_targets` spatiotemporal blocks of shared `(bt, bh, bw)` size across a
-    `(T_grid, H_grid, W_grid)` tubelet grid (flat index `t * (H * W) + h * W + w`). Fully
-    vectorized across the batch dimension: the union of masked blocks forms the target set and its
-    complement forms the visible context set; both are trimmed to fixed batch-aligned lengths
-    `(B, Mc)` and `(B, Mt)` while remaining strictly disjoint for every clip in the batch.
+    Supports single-group mode (`groups=None`, returning `(ctx_idx, tgt_idx)`) and multi-group
+    mode (`groups=[...]`, returning a list of `(ctx_idx, tgt_idx)` pairs) on a `(T, H, W)`
+    tubelet grid (`t * (H * W) + h * W + w`), keeping context and target indices strictly disjoint.
 
     Args:
-        grid_size: Default 3D tubelet grid `(T_grid, H_grid, W_grid)`. Optional if passed at call
-            time.
-        num_targets: Number of 3D masked blocks whose union defines the target mask (default 8).
-        target_scale: `(min, max)` spatial area fraction per block.
-        temporal_scale: `(min, max)` temporal span fraction per block. Defaults to `(1.0, 1.0)`
-            (full-clip tubelets, matching official V-JEPA).
-        aspect_ratio: `(min, max)` spatial aspect ratio per block.
-        min_keep: Minimum desired visible context tokens per clip.
-        fixed_context_len: Optional cap/target for `Mc` across batches.
-        fixed_target_len: Optional cap/target for `Mt` across batches.
+        grid_size: Default 3D tubelet grid `(T_grid, H_grid, W_grid)`. Optional if passed at call.
+        num_targets: Single-group mode: number of 3D masked blocks per clip (default 8).
+        target_scale: Single-group mode: `(min, max)` spatial area fraction per block.
+        temporal_scale: Single-group mode: `(min, max)` temporal span fraction per block.
+        aspect_ratio: Single-group mode: `(min, max)` spatial aspect ratio per block.
+        min_keep: Single-group mode: minimum desired visible context tokens per clip.
+        fixed_context_len: Single-group mode: optional cap/target for `Mc` across batches.
+        fixed_target_len: Single-group mode: optional cap/target for `Mt` across batches.
+        groups: Optional non-empty sequence of mappings with keys `num_blocks`, `spatial_scale`,
+            and optional `temporal_scale` (`(1.0, 1.0)`) and `aspect_ratio` (`(0.75, 1.5)`).
     """
 
     def __init__(
@@ -451,7 +536,24 @@ class MultiBlock3DMasker:
         min_keep: int = 10,
         fixed_context_len: int | None = None,
         fixed_target_len: int | None = None,
+        *,
+        groups: Sequence[Mapping[str, object]] | None = None,
     ) -> None:
+        self.grid_size = _parse_grid_3d(grid_size) if grid_size is not None else None
+        self.groups: tuple[_MaskGroup3D, ...] | None = None
+        if groups is not None:
+            if fixed_context_len is not None or fixed_target_len is not None:
+                raise ValueError(
+                    "fixed_context_len and fixed_target_len are not supported with groups."
+                )
+            if isinstance(groups, (str, bytes, Mapping)) or not isinstance(groups, Sequence):
+                raise TypeError(
+                    f"groups must be a sequence of mappings, got {type(groups).__name__}."
+                )
+            if not groups:
+                raise ValueError("groups must contain at least one mask group.")
+            self.groups = tuple(_MaskGroup3D(**g) for g in groups)
+
         if num_targets < 1:
             raise ValueError(f"num_targets must be >= 1, got {num_targets}.")
         if min_keep < 1:
@@ -461,7 +563,6 @@ class MultiBlock3DMasker:
         if fixed_target_len is not None and fixed_target_len < 1:
             raise ValueError(f"fixed_target_len must be >= 1, got {fixed_target_len}.")
 
-        self.grid_size = _parse_grid_3d(grid_size) if grid_size is not None else None
         self.num_targets = int(num_targets)
         self.target_scale = _validate_range("target_scale", target_scale, upper=1.0)
         self.temporal_scale = _validate_range("temporal_scale", temporal_scale, upper=1.0)
@@ -477,7 +578,7 @@ class MultiBlock3DMasker:
         grid_size: tuple[int, int, int] | None = None,
         generator: torch.Generator | None = None,
         device: torch.device | str | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]]:
         """Sample batch-aligned 3D tubelet context and target indices.
 
         Args:
@@ -487,15 +588,26 @@ class MultiBlock3DMasker:
             device: Optional target device for returned index tensors.
 
         Returns:
-            `(ctx_idx, tgt_idx)` of shapes `(B, Mc)` and `(B, Mt)`, dtype `torch.long`, strictly
-            disjoint per clip with indices in `[0, T_grid * H_grid * W_grid)`.
+            In single-group mode (`groups is None`): `(ctx_idx, tgt_idx)` of shapes `(B, Mc)` and
+            `(B, Mt)`, dtype `torch.long`, strictly disjoint per clip with indices in
+            `[0, T_grid * H_grid * W_grid)`.
+            In groups mode (`groups is not None`): list of `len(groups)` pairs
+            `[(ctx_idx, tgt_idx), ...]`, each pair shaped `(B, Mc_g)` and `(B, Mt_g)`,
+            dtype `torch.long`.
         """
-        if batch_size < 1:
-            raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
+        batch_size = _parse_positive_int("batch_size", batch_size)
         resolved = _parse_grid_3d(grid_size) if grid_size is not None else self.grid_size
         if resolved is None:
             raise ValueError("grid_size=(T, H, W) must be provided at init or call time.")
         t_grid, h_grid, w_grid = resolved
+
+        if self.groups is not None:
+            pairs = [_sample_group_3d(batch_size, g, resolved, generator) for g in self.groups]
+            if device is not None:
+                dev = torch.device(device)
+                pairs = [(c.to(device=dev), t.to(device=dev)) for c, t in pairs]
+            return pairs
+
         num_tokens = t_grid * h_grid * w_grid
 
         if self.fixed_context_len is not None and self.fixed_context_len >= num_tokens:
