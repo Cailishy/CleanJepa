@@ -24,7 +24,7 @@ from torch.utils.data import Dataset
 
 from cleanjepa.configs.schema import DataConfig
 from cleanjepa.data.hub import resolve_data
-from cleanjepa.data.vision import _as_data_mapping
+from cleanjepa.data.vision import _SPLIT_DIR_NAMES, _as_data_mapping
 from cleanjepa.masking.multiview import random_resized_crop_batch
 
 _VIDEO_EXTENSIONS = frozenset({".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v"})
@@ -629,6 +629,14 @@ def _resolve_video_folder_root(path: str | Path, split: str | None) -> Path:
             has_entries = any(not p.name.startswith(".") for p in candidate.iterdir())
             if has_entries:
                 return candidate
+            raise FileNotFoundError(f"Video folder split directory {candidate} is empty.")
+        if base.is_dir():
+            for child in sorted(base.iterdir()):
+                if child.is_dir() and child.name.lower() in _SPLIT_DIR_NAMES:
+                    raise FileNotFoundError(
+                        f"Video folder split {split!r} not found under {base} "
+                        f"(found split directory {child.name!r})."
+                    )
     return base
 
 

@@ -104,6 +104,64 @@ def test_hdf5_validation_holds_out_whole_episodes(tmp_path: Path) -> None:
     assert len(val_eps) == 2  # 10% of the episodes
 
 
+def _video_cfg(source: str, path: str | Path, batch_size: int = 8) -> TrainConfig:
+    cfg = TrainConfig()
+    cfg.data.source, cfg.data.path, cfg.data.batch_size = source, str(path), batch_size
+    cfg.data.frameskip, cfg.encoder.num_frames, cfg.encoder.img_size, cfg.eval_every = 1, 4, 28, 1
+    return cfg
+
+
+def test_hdf5_single_episode_does_not_split_overlapping_windows(tmp_path: Path) -> None:
+    make_datasets = _load_recipe("pretrain_video").make_datasets
+    # One 16-step episode yields 13 overlapping windows; return val=None instead of a random split.
+    one_ep = _toy_h5(tmp_path / "one.h5", episodes=1, steps=16, size=28)
+    train, val = make_datasets(_video_cfg("hdf5", one_ep, batch_size=8))
+    assert val is None and len(train) == 13 and set(train.window_episodes.tolist()) == {0}
+    # Healthy control: two 16-step episodes can hold out one whole episode (>= 8 train windows).
+    two_ep = _toy_h5(tmp_path / "two.h5", episodes=2, steps=16, size=28)
+    tr2, va2 = make_datasets(_video_cfg("hdf5", two_ep, batch_size=8))
+    assert va2 is not None
+    tr_eps, va_eps = set(tr2.window_episodes.tolist()), set(va2.window_episodes.tolist())
+    assert tr_eps and va_eps and tr_eps.isdisjoint(va_eps)
+
+
+def test_video_folder_split_layout_prevents_leak_and_preserves_unsplit(tmp_path: Path) -> None:
+    make_datasets = _load_recipe("pretrain_video").make_datasets
+    # Missing or empty requested train/ next to populated val/ must fail instead of falling back.
+    split_root = tmp_path / "explicit"
+    (split_root / "val").mkdir(parents=True)
+    (split_root / "val" / "video.avi").write_bytes(b"")
+    with pytest.raises(FileNotFoundError, match="train"):
+        make_datasets(_video_cfg("video_folder", split_root, batch_size=1))
+
+    (split_root / "train").mkdir()
+    with pytest.raises(FileNotFoundError, match="empty"):
+        make_datasets(_video_cfg("video_folder", split_root, batch_size=1))
+
+    # Healthy controls: explicit train/ + val/, flat directory, and class-only directory.
+    (split_root / "train" / "tr.avi").write_bytes(b"")
+    tr, va = make_datasets(_video_cfg("video_folder", split_root, batch_size=1))
+    assert tr.root == split_root / "train" and va is not None and va.root == split_root / "val"
+    assert [p.name for p, _ in tr.samples] == ["tr.avi"]
+    assert [p.name for p, _ in va.samples] == ["video.avi"]
+    (split_root / "val" / "video.avi").unlink()
+    with pytest.raises(FileNotFoundError, match="empty"):
+        make_datasets(_video_cfg("video_folder", split_root, batch_size=1))
+
+    flat = tmp_path / "flat"
+    flat.mkdir()
+    (flat / "a.avi").write_bytes(b"")
+    flat_tr, flat_va = make_datasets(_video_cfg("video_folder", flat, batch_size=4))
+    assert flat_tr.root == flat and flat_tr.classes == ["unlabeled"] and flat_va is None
+
+    cls_only = tmp_path / "classes"
+    for cls in ("walk", "run"):
+        (cls_only / cls).mkdir(parents=True)
+        (cls_only / cls / f"{cls}.avi").write_bytes(b"")
+    cls_tr, cls_va = make_datasets(_video_cfg("video_folder", cls_only, batch_size=4))
+    assert cls_tr.root == cls_only and cls_tr.classes == ["run", "walk"] and cls_va is None
+
+
 def test_video_presets_and_compile_fixed_mask_lengths() -> None:
     mod = _load_recipe("pretrain_video")
 
