@@ -236,6 +236,8 @@ def color_jitter_batch(
         y = (y - gray) * s_factor.view(B, 1, 1, 1) + gray
 
     out = torch.where(apply_mask, y, x)
+    if orig_dtype == torch.uint8:
+        return out.round().clamp_(0.0, 255.0).to(dtype=orig_dtype)
     return out.to(dtype=orig_dtype) if out.dtype != orig_dtype else out
 
 

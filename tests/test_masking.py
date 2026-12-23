@@ -312,3 +312,18 @@ def test_masker_registry_and_config_compatibility(monkeypatch: pytest.MonkeyPatc
         register_masker("", lambda cfg: cfg)
     with pytest.raises(ValueError, match="Unknown masker"):
         build_masker({"masking": "nonexistent_masker"})
+
+
+def test_color_jitter_batch_uint8_clamps_without_wraparound():
+    from cleanjepa.masking.multiview import color_jitter_batch
+
+    bright = torch.full((8, 3, 8, 8), 250, dtype=torch.uint8)
+    out = color_jitter_batch(
+        bright, brightness=0.8, contrast=0.0, saturation=0.0, prob=1.0,
+        generator=torch.Generator().manual_seed(0),
+    )
+    # Brightness factor lies in [0.2, 1.8], so 250 * factor lies in [50, 255] after clamping;
+    # without clamping, >255 wraps modulo 256 down to values like 47.
+    assert out.dtype == torch.uint8
+    assert int(out.min().item()) >= 50
+    assert int(out.max().item()) == 255

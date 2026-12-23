@@ -413,7 +413,14 @@ class MultimodalJEPA(nn.Module):
             out = self.text_encoder(input_ids, attention_mask=attention_mask)
             if out.ndim == 3:
                 txt_tokens = out
-                pooled = out.mean(dim=1)
+                if attention_mask is not None and attention_mask.shape[:2] == out.shape[:2]:
+                    valid = _normalize_valid_mask(
+                        attention_mask, out.size(0), out.size(1), out.device
+                    )
+                    valid_f = valid.unsqueeze(-1).to(dtype=out.dtype)
+                    pooled = (out * valid_f).sum(dim=1) / valid_f.sum(dim=1).clamp_min(1.0)
+                else:
+                    pooled = out.mean(dim=1)
             else:
                 pooled = out
                 txt_tokens = out.unsqueeze(1)
@@ -456,6 +463,9 @@ class MultimodalJEPA(nn.Module):
             if attention_mask is None and isinstance(self.text_encoder, TextTransformerEncoder)
             else attention_mask
         )
+        if eff_mask is not None and eff_mask.shape[1] != txt_tokens.size(1):
+            # External pooled (2D) encoders collapse tokens to Nc=1; drop the token-length mask.
+            eff_mask = None
         pred_txt = self.predict_text_from_vision(vis_tokens)
         pred_vis = self.predict_vision_from_text(txt_tokens, attention_mask=eff_mask)
         return {
@@ -467,7 +477,12 @@ class MultimodalJEPA(nn.Module):
 
 
 def _build_cross_modal(cfg: Mapping[str, object]) -> nn.Module:
-    context_dim = int(cfg.get("context_dim", cfg.get("enc_dim", cfg["embed_dim"])))
+    raw_ctx = cfg.get("context_dim")
+    if raw_ctx is None:
+        raw_ctx = cfg.get("enc_dim")
+    if raw_ctx is None:
+        raw_ctx = cfg["embed_dim"]
+    context_dim = int(raw_ctx)
     target_dim = int(cfg.get("target_dim", cfg.get("latent_dim", context_dim)))
     return CrossModalPredictor(
         context_dim=context_dim,

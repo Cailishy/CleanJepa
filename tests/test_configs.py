@@ -384,3 +384,17 @@ def test_set_values_is_typed_and_does_not_mutate(tmp_path: Path):
     invalid.write_text("- 1\n- 2\n", encoding="utf-8")
     with pytest.raises(ValueError, match="root must be a mapping"):
         load_config_mapping(invalid)
+
+
+def test_splitjepa_validates_split_invariant_against_state_dim():
+    from cleanjepa.configs import parse_wm_args
+
+    # When state_dim < embed_dim, split_invariant must default to and validate against state_dim.
+    args = parse_wm_args(
+        ["--data", "x.h5", "--splitjepa", "--embed-dim", "32", "--state-dim", "16"]
+    )
+    assert args.state_dim == 16 and args.split_invariant == 8
+    with pytest.raises(SystemExit):
+        parse_wm_args(
+            ["--data", "x.h5", "--splitjepa", "--embed-dim", "32", "--state-dim", "16", "--split-invariant", "16"]
+        )

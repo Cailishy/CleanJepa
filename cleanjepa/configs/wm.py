@@ -466,9 +466,9 @@ def parse_wm_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         if args.rep != "cls" or args.no_projector or args.reg == "rdmreg":
             p.error("--splitjepa needs --rep cls, a projector, and no rdmreg: the heads split one projected latent per frame.")
         if args.split_invariant is None:
-            args.split_invariant = args.embed_dim // 2
-        if not 0 < args.split_invariant < args.embed_dim:
-            p.error(f"--split-invariant must be in [1, {args.embed_dim - 1}].")
+            args.split_invariant = args.state_dim // 2
+        if not 0 < args.split_invariant < args.state_dim:
+            p.error(f"--split-invariant must be in [1, {args.state_dim - 1}].")
         if args.sadl_weight > 0:
             p.error("--splitjepa cannot be combined with --sadl-weight: the matched frames have no encoder features in SADL's batch.")
         if args.split_inv_weight < 0 or args.split_pair_bins < 0:

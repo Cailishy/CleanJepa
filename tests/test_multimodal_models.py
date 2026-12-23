@@ -273,3 +273,44 @@ def test_multimodal_jepa_image_and_video_bidirectional_and_bf16():
         model.encode_vision(vid_bcthw)
     with pytest.raises(ValueError, match="5D"):
         vid_model.encode_vision(images)
+
+
+def test_multimodal_external_text_encoders_and_cross_modal_builder() -> None:
+    from cleanjepa.models.multimodal import _build_cross_modal
+
+    # _build_cross_modal must not require embed_dim when context_dim is supplied.
+    cm = _build_cross_modal({"context_dim": 16, "target_dim": 12, "pred_dim": 16, "depth": 1, "heads": 2})
+    assert cm.in_proj.in_features == 16 and cm.out_proj.out_features == 12
+
+    vis = ViTEncoder(img_size=16, patch_size=8, embed_dim=16, depth=1, heads=2)
+
+    # 2D external text encoder: forward drops token-length attention_mask cleanly.
+    class _Ext2DText(torch.nn.Module):
+        embed_dim = 16
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = torch.nn.Linear(4, 16)
+
+        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+            return self.proj(input_ids.float())
+
+    mm2d = MultimodalJEPA(vis, _Ext2DText(), latent_dim=16, pred_dim=16, pred_depth=1, pred_heads=2, projector_hidden=32)
+    out2d = mm2d(torch.randn(2, 3, 16, 16), torch.ones(2, 4, dtype=torch.long), attention_mask=torch.ones(2, 4, dtype=torch.long))
+    assert out2d["pred_vis"].shape == (2, 16) and torch.isfinite(out2d["pred_vis"]).all()
+
+    # 3D external text encoder: encode_text pools over valid (unmasked) tokens only.
+    class _Ext3DText(torch.nn.Module):
+        embed_dim = 16
+
+        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+            # First token is all 1.0, trailing pad tokens are 100.0.
+            x = torch.full((input_ids.size(0), input_ids.size(1), 16), 100.0)
+            x[:, 0] = 1.0
+            return x
+
+    mm3d = MultimodalJEPA(vis, _Ext3DText(), latent_dim=16, pred_dim=16, pred_depth=1, pred_heads=2, projector_hidden=32).eval()
+    mask = torch.tensor([[1, 0, 0, 0], [1, 0, 0, 0]], dtype=torch.long)
+    z_masked = mm3d.encode_text(torch.ones(2, 4, dtype=torch.long), attention_mask=mask)
+    z_clean = mm3d.text_projector(torch.ones(2, 16))
+    torch.testing.assert_close(z_masked, z_clean, atol=1e-6, rtol=1e-6)

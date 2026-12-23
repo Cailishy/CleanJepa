@@ -49,6 +49,7 @@ class FrozenDINOv2Encoder(nn.Module):
         self.img_size = img_size
         self.patch_size = 14
         self.grid_size = img_size // 14
+        self.use_cls_token = True
 
         if backbone is not None:
             self.backbone = backbone
@@ -76,17 +77,22 @@ class FrozenDINOv2Encoder(nn.Module):
         return_tokens: str = "patches",
         pool: int = 1,
     ) -> torch.Tensor:
-        """Encode images (B, C, H, W) -> (B, D) for cls or (B, N, D) for patches."""
+        """Encode images (B, C, H, W) -> (B, D) for cls, (B, N, D) for patches, or (B, 1+N, D) for all."""
         if hasattr(self.backbone, "forward_features"):
             feats = self.backbone.forward_features(pixels)
             if return_tokens == "cls":
                 return feats["x_norm_clstoken"]
+            if return_tokens == "all":
+                cls_tok = feats["x_norm_clstoken"].unsqueeze(1)
+                return torch.cat([cls_tok, pool_patch_tokens(feats["x_norm_patchtokens"], pool)], dim=1)
             tok = feats["x_norm_patchtokens"]
         else:
             # Generic fallback for custom ViT backbones
             out = self.backbone(pixels, return_tokens=return_tokens, pool=1)
             if return_tokens == "cls":
                 return out
+            if return_tokens == "all":
+                return torch.cat([out[:, :1], pool_patch_tokens(out[:, 1:], pool)], dim=1)
             tok = out
 
         if return_tokens != "patches":

@@ -216,6 +216,29 @@ def test_extract_features_pools_eval_mode_uint8_and_bf16():
     with pytest.raises(ValueError, match="use_cls_token"):
         extract_features(no_cls, loader, device="cpu", pool="cls")
 
+    # FrozenDINOv2Encoder supports return_tokens="all" so extract_features(..., pool="concat") works.
+    from cleanjepa.models.dinov2 import FrozenDINOv2Encoder
+
+    class _FakeDINO(torch.nn.Module):
+        embed_dim = 16
+
+        def forward_features(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+            b = x.size(0)
+            return {
+                "x_norm_clstoken": torch.ones(b, 16) * 2.0,
+                "x_norm_patchtokens": torch.ones(b, 4, 16) * 5.0,
+            }
+
+    dino = FrozenDINOv2Encoder(img_size=28, backbone=_FakeDINO(), embed_dim=16)
+    dino_loader = DataLoader(
+        TensorDataset(torch.randint(0, 256, (4, 3, 28, 28), dtype=torch.uint8), torch.arange(4)),
+        batch_size=2,
+    )
+    dino_concat, _ = extract_features(dino, dino_loader, device="cpu", pool="concat")
+    assert dino_concat.shape == (4, 32)
+    torch.testing.assert_close(dino_concat[:, :16], torch.full((4, 16), 2.0))
+    torch.testing.assert_close(dino_concat[:, 16:], torch.full((4, 16), 5.0))
+
 
 def test_last_layers_flow_through_pooled_token_and_dense_extraction():
     encoder = ViTEncoder(img_size=16, patch_size=8, embed_dim=24, depth=2, heads=2).eval()
