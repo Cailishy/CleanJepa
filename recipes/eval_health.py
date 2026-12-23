@@ -493,12 +493,17 @@ def _world_metrics(
     actions: torch.Tensor,
     args: argparse.Namespace,
     device: torch.device,
+    img_size: int | None = None,
 ) -> dict[str, float]:
     T = clips.size(1)
     init = _history_size(model)
     if T <= init:
         raise SystemExit(f"--frames={T} must exceed the model history_size={init}")
-    enc_img_size = int(getattr(model.encoder, "img_size", args.img_size))
+    enc_img_size = (
+        int(img_size)
+        if img_size is not None
+        else int(getattr(getattr(model, "encoder", None), "img_size", args.img_size))
+    )
     gt_chunks: list[torch.Tensor] = []
     noisy_chunks: list[torch.Tensor] = []
     pred_chunks: list[torch.Tensor] = []
@@ -580,8 +585,10 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
     noisy_clips = _add_pixel_noise(clips, args.noise_std, seed=args.seed + 1)
     if world:
         assert actions is not None
-        metrics = _world_metrics(model, clips, noisy_clips, actions, args, device)
-        random_metrics = _world_metrics(_random_copy(model, args.seed), clips, noisy_clips, actions, args, device)
+        metrics = _world_metrics(model, clips, noisy_clips, actions, args, device, img_size=img_size)
+        random_metrics = _world_metrics(
+            _random_copy(model, args.seed), clips, noisy_clips, actions, args, device, img_size=img_size
+        )
     else:
         metrics = _encoder_metrics(model, clips, noisy_clips, labels, args, device)
         random_metrics = _encoder_metrics(_random_copy(encoder, args.seed), clips, noisy_clips, labels, args, device)

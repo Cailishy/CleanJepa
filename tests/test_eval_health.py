@@ -407,3 +407,37 @@ def test_eval_health_lewam_pt_and_v2_paths(tmp_path):
     _health_pt_and_v2_round_trip(
         tmp_path, model, args, stats, img_size=28, frames=4, action_dim=6
     )
+
+
+def test_eval_health_vjepa2_ac_uses_inferred_img_size_without_flag(tmp_path):
+    from cleanjepa.checkpoint import VJEPA2AC_CHECKPOINT_FORMAT
+    from cleanjepa.models.ac_predictor import ACPredictor, VJEPA2ACWorldModel
+
+    enc = VideoViTEncoder(
+        img_size=16, patch_size=8, tubelet_size=2, num_frames=2, embed_dim=16, depth=1, heads=2
+    )
+    pred = ACPredictor(embed_dim=16, action_dim=2, grid_size=(2, 2), pred_dim=16, depth=1, heads=2)
+    vac = VJEPA2ACWorldModel(enc, pred, history_size=2).eval()
+    ckpt = tmp_path / "vac_16.pt"
+    torch.save(
+        {
+            "format": VJEPA2AC_CHECKPOINT_FORMAT,
+            "model": vac.state_dict(),
+            "args": {
+                "img_size": 16, "patch_size": 8, "tubelet_size": 2, "enc_dim": 16, "enc_depth": 1,
+                "enc_heads": 2, "pred_dim": 16, "pred_depth": 1, "pred_heads": 2,
+                "history_size": 2, "frameskip": 1,
+            },
+            "action_dim": 2,
+            "action_stats": {"mean": torch.zeros(2), "std": torch.ones(2)},
+        },
+        ckpt,
+    )
+    # Omit --img-size (defaults to 32); VideoViTEncoder has no .img_size attr so _world_metrics
+    # must use the inferred img_size=16 instead of falling back to args.img_size=32.
+    result = _recipe_run(
+        tmp_path, ckpt, "--synthetic-video", "--num-samples", "4", "--frames", "4", "--batch-size", "2"
+    )
+    assert result["kind"] == "health_world_model"
+    assert result["config"]["img_size"] == 16
+    _assert_matched_random_keys(result["metrics"])

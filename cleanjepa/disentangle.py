@@ -62,7 +62,8 @@ def whiten(
     d = h.size(1)
     if dims is not None and not 1 <= dims <= d:
         raise ValueError(f"dims={dims} must be in [1, {d}]")
-    h64 = h.detach().to(torch.float64)
+    # Run FP64 eigendecomposition on CPU so MPS (which lacks float64/eigh) works cleanly.
+    h64 = h.detach().to(device="cpu", dtype=torch.float64)
     mean = h64.mean(dim=0)
     centered = h64 - mean
     cov = centered.T @ centered / (h64.size(0) - 1)
@@ -73,7 +74,11 @@ def whiten(
     else:
         # Top-`dims` directions, largest variance first.
         W = (evecs * inv_sqrt)[:, -dims:].flip(-1)
-    return (centered @ W).to(h.dtype), mean.to(h.dtype), W.to(h.dtype)
+    return (
+        (centered @ W).to(device=h.device, dtype=h.dtype),
+        mean.to(device=h.device, dtype=h.dtype),
+        W.to(device=h.device, dtype=h.dtype),
+    )
 
 
 def local_jacobians(

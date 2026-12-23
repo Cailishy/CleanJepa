@@ -124,6 +124,7 @@ def train_dense_probe(
     with disable_autocast(dev):
         probe.train()
         for _ in range(epochs):
+            stepped = False
             perm = torch.randperm(n_train, generator=perm_gen)
             if dev.type != "cpu":
                 perm = perm.to(dev)
@@ -131,13 +132,17 @@ def train_dense_probe(
                 idx = perm[start : start + eff_batch]
                 outputs = probe(train_x[idx], out_size=out_size)  # (b, C, H, W)
                 if task == "classification":
+                    if not bool((train_y[idx] != ignore_index).any().item()):
+                        continue
                     loss = F.cross_entropy(outputs, train_y[idx], ignore_index=ignore_index)
                 else:
                     loss = F.mse_loss(outputs, train_y[idx])
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 optimizer.step()
-            scheduler.step()
+                stepped = True
+            if stepped:
+                scheduler.step()
     probe.eval()
     return probe
 
@@ -156,64 +161,74 @@ def eval_dense_probe(
     targets = _check_dense_inputs(val_grids, val_targets, task, "val")
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
-    dev = torch.device(device) if device is not None else next(probe.parameters()).device
+    orig_dev = next(probe.parameters()).device
+    dev = torch.device(device) if device is not None else orig_dev
     n_val = val_grids.size(0)
     out_size = (int(targets.size(-2)), int(targets.size(-1)))
     c = probe.num_outputs
 
-    with eval_mode(probe), disable_autocast(dev):
-        if task == "classification":
-            # Accumulate on CPU in FP64 so MPS (which lacks float64) is supported cleanly.
-            confusion = torch.zeros(c * c, dtype=torch.float64)
-            loss_sum, n_valid = 0.0, 0
+    moved = orig_dev != dev
+    if moved:
+        probe.to(dev)
+    try:
+        with eval_mode(probe), disable_autocast(dev):
+            if task == "classification":
+                # Accumulate on CPU in FP64 so MPS (which lacks float64) is supported cleanly.
+                confusion = torch.zeros(c * c, dtype=torch.float64)
+                loss_sum, n_valid = 0.0, 0
+                for start in range(0, n_val, batch_size):
+                    x = val_grids[start : start + batch_size].to(device=dev, dtype=torch.float32)
+                    y = targets[start : start + batch_size].to(dev)
+                    logits = probe(x, out_size=out_size)  # (b, C, H, W)
+                    valid = y != ignore_index
+                    true = y[valid]
+                    if true.numel() == 0:
+                        continue
+                    if int(true.min().item()) < 0 or int(true.max().item()) >= c:
+                        raise ValueError(f"Mask values must lie in [0, {c}) or equal ignore_index")
+                    loss_sum += float(
+                        F.cross_entropy(logits, y, ignore_index=ignore_index, reduction="sum").item()
+                    )
+                    n_valid += true.numel()
+                    pred = logits.argmax(dim=1)[valid]
+                    bins = (true * c + pred).to(device="cpu", dtype=torch.long)
+                    confusion += torch.bincount(bins, minlength=c * c).to(torch.float64)
+                if n_valid == 0:
+                    raise ValueError("val_targets contain no pixels other than ignore_index")
+                conf = confusion.reshape(c, c)  # rows: target class, columns: predicted class
+                tp = conf.diagonal()
+                union = conf.sum(dim=0) + conf.sum(dim=1) - tp
+                present = union > 0
+                return {
+                    "pixel_acc": 100.0 * float(tp.sum().item()) / n_valid,
+                    "miou": 100.0 * float((tp[present] / union[present]).mean().item()),
+                    "val_loss": loss_sum / n_valid,
+                }
+
+            # Regression: per-channel float64 sums on CPU (exact and MPS-safe).
+            sq_err = torch.zeros(c, dtype=torch.float64)
+            y_sum = torch.zeros(c, dtype=torch.float64)
+            y_sq_sum = torch.zeros(c, dtype=torch.float64)
+            n_pix = 0
             for start in range(0, n_val, batch_size):
                 x = val_grids[start : start + batch_size].to(device=dev, dtype=torch.float32)
-                y = targets[start : start + batch_size].to(dev)
-                logits = probe(x, out_size=out_size)  # (b, C, H, W)
-                valid = y != ignore_index
-                true = y[valid]
-                if true.numel() == 0:
-                    continue
-                if int(true.min().item()) < 0 or int(true.max().item()) >= c:
-                    raise ValueError(f"Mask values must lie in [0, {c}) or equal ignore_index")
-                loss_sum += float(
-                    F.cross_entropy(logits, y, ignore_index=ignore_index, reduction="sum").item()
-                )
-                n_valid += true.numel()
-                pred = logits.argmax(dim=1)[valid]
-                bins = (true * c + pred).to(device="cpu", dtype=torch.long)
-                confusion += torch.bincount(bins, minlength=c * c).to(torch.float64)
-            if n_valid == 0:
-                raise ValueError("val_targets contain no pixels other than ignore_index")
-            conf = confusion.reshape(c, c)  # rows: target class, columns: predicted class
-            tp = conf.diagonal()
-            union = conf.sum(dim=0) + conf.sum(dim=1) - tp
-            present = union > 0
+                y = targets[start : start + batch_size].cpu().to(torch.float64)
+                if y.size(1) != c:
+                    raise ValueError(
+                        f"Regression targets have {y.size(1)} channels, probe outputs {c}"
+                    )
+                pred = probe(x, out_size=out_size).cpu().to(torch.float64)  # (b, C, H, W)
+                sq_err += (pred - y).pow(2).sum(dim=(0, 2, 3))
+                y_sum += y.sum(dim=(0, 2, 3))
+                y_sq_sum += y.pow(2).sum(dim=(0, 2, 3))
+                n_pix += y.size(0) * y.size(2) * y.size(3)
+            sst = (y_sq_sum - y_sum.pow(2) / n_pix).clamp_min(1e-12)
+            mse = float(sq_err.sum().item()) / (n_pix * c)
             return {
-                "pixel_acc": 100.0 * float(tp.sum().item()) / n_valid,
-                "miou": 100.0 * float((tp[present] / union[present]).mean().item()),
-                "val_loss": loss_sum / n_valid,
+                "r2": float((1.0 - sq_err / sst).mean().item()),
+                "rmse": mse**0.5,
+                "val_loss": mse,
             }
-
-        # Regression: per-channel float64 sums on CPU (exact and MPS-safe).
-        sq_err = torch.zeros(c, dtype=torch.float64)
-        y_sum = torch.zeros(c, dtype=torch.float64)
-        y_sq_sum = torch.zeros(c, dtype=torch.float64)
-        n_pix = 0
-        for start in range(0, n_val, batch_size):
-            x = val_grids[start : start + batch_size].to(device=dev, dtype=torch.float32)
-            y = targets[start : start + batch_size].cpu().to(torch.float64)
-            if y.size(1) != c:
-                raise ValueError(f"Regression targets have {y.size(1)} channels, probe outputs {c}")
-            pred = probe(x, out_size=out_size).cpu().to(torch.float64)  # (b, C, H, W)
-            sq_err += (pred - y).pow(2).sum(dim=(0, 2, 3))
-            y_sum += y.sum(dim=(0, 2, 3))
-            y_sq_sum += y.pow(2).sum(dim=(0, 2, 3))
-            n_pix += y.size(0) * y.size(2) * y.size(3)
-        sst = (y_sq_sum - y_sum.pow(2) / n_pix).clamp_min(1e-12)
-        mse = float(sq_err.sum().item()) / (n_pix * c)
-        return {
-            "r2": float((1.0 - sq_err / sst).mean().item()),
-            "rmse": mse**0.5,
-            "val_loss": mse,
-        }
+    finally:
+        if moved:
+            probe.to(orig_dev)

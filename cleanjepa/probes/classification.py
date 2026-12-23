@@ -59,7 +59,8 @@ def knn_evaluate(
         if int(train_y.min().item()) < 0 or int(val_y_all.min().item()) < 0:
             raise ValueError("Labels must be non-negative integers")
 
-        num_classes = int(max(int(train_y.max().item()), int(val_y_all.max().item()))) + 1
+        classes, train_y_idx = torch.unique(train_y, return_inverse=True)
+        num_classes = int(classes.numel())
         k_eff = min(k, train_x.size(0))
         top5_k = min(5, num_classes)
         n_val = val_feats.size(0)
@@ -74,7 +75,7 @@ def knn_evaluate(
             )
             sim = val_chunk @ train_x.T  # (C, N_train)
             top_sim, top_idx = sim.topk(k_eff, dim=-1, largest=True, sorted=True)  # (C, k_eff)
-            top_labels = train_y[top_idx]  # (C, k_eff)
+            top_labels = train_y_idx[top_idx]  # (C, k_eff)
 
             # Subtracting the row max scales all class votes by a positive constant per query,
             # preserving exact class rankings while preventing exp() overflow at small temperatures.
@@ -83,9 +84,11 @@ def knn_evaluate(
             votes.scatter_add_(1, top_labels, weights)
 
             chunk_y = val_y_all[start:end]
-            top1_correct += int((votes.argmax(dim=-1) == chunk_y).sum().item())
-            top5_preds = votes.topk(top5_k, dim=-1, largest=True, sorted=True).indices
-            top5_correct += int((top5_preds == chunk_y.unsqueeze(-1)).any(dim=-1).sum().item())
+            top1_correct += int((classes[votes.argmax(dim=-1)] == chunk_y).sum().item())
+            top5_vals, top5_idx = votes.topk(top5_k, dim=-1, largest=True, sorted=True)
+            # Trailing zero-vote ties must not credit classes that received no neighbor votes.
+            top5_hits = (classes[top5_idx] == chunk_y.unsqueeze(-1)) & (top5_vals > 0.0)
+            top5_correct += int(top5_hits.any(dim=-1).sum().item())
 
     return {
         "top1": 100.0 * top1_correct / n_val,

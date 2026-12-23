@@ -1156,3 +1156,28 @@ def test_eval_probe_dense_rejects_datasets_without_masks():
     assert mask.shape == (8, 8) and mask.dtype == torch.long
     # One 4x4 foreground square of a class in [1, 3) on background 0.
     assert int((mask > 0).sum()) == 16 and set(mask.unique().tolist()) <= {0, 1, 2}
+
+
+def test_knn_zero_vote_top5_and_sparse_labels_and_dense_probe_guards():
+    # Unseen class 1 with k=1 neighbor in class 5 receives zero votes and must score 0% top-5.
+    tr_f = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+    tr_y = torch.tensor([5, 9])
+    te_f = torch.tensor([[1.0, 0.0]])
+    res = knn_evaluate(tr_f, tr_y, te_f, torch.tensor([1]), k=1)
+    assert res == {"top1": 0.0, "top5": 0.0}
+
+    # Sparse large label IDs evaluate without allocating a giant (chunk, max_label + 1) matrix.
+    sparse_res = knn_evaluate(
+        tr_f, torch.tensor([10, 1_000_000]), tr_f, torch.tensor([10, 1_000_000]), k=1
+    )
+    assert sparse_res == {"top1": 100.0, "top5": 100.0}
+
+    # train_dense_probe skips all-ignore_index minibatches (no NaN loss / corrupted weights).
+    grids = torch.randn(4, 2, 2, 8)
+    all_ignored = torch.full((4, 2, 2), -100, dtype=torch.long)
+    probe = train_dense_probe(grids, all_ignored, num_outputs=3, epochs=2, batch_size=2, ignore_index=-100)
+    assert all(torch.isfinite(p).all() for p in probe.parameters())
+    # eval_dense_probe moves probe to the requested device and restores original device afterwards.
+    valid_y = torch.zeros(4, 2, 2, dtype=torch.long)
+    out = eval_dense_probe(probe, grids, valid_y, ignore_index=-100, device="cpu")
+    assert math.isfinite(out["val_loss"]) and next(probe.parameters()).device.type == "cpu"
