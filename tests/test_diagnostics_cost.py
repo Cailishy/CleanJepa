@@ -266,3 +266,62 @@ def test_estimate_plan_cost_tracks_execution_plan() -> None:
 
     with pytest.raises(TypeError, match="ExecutionPlan"):
         estimate_plan_cost("not_a_plan", **shape)  # type: ignore[arg-type]
+
+
+def test_estimate_plan_cost_3d_targets_separate_sources_and_validation() -> None:
+    B, C, K, M, D, depth = 1, 3, 4, 2, 16, 2
+    ctx = torch.arange(C).reshape(B, C)
+    tgt_3d = torch.arange(K * M).reshape(B, K, M)
+    tgt_2d = torch.arange(M).reshape(B, M)
+    shape = dict(batch_size=B, prefix_len=C, branch_len=M, dim=D, depth=depth)
+
+    # Single 3D (B, K, M), grouped 3D (B*R, K), and separate-source 2D (B*R, 1) known answers.
+    modes = [
+        ("isolated", False, "shared_prefix", False, 129152.0, 103168.0),
+        ("causal", False, "shared_prefix", True, 127552.0, 101504.0),
+        ("isolated", True, "folded_batch", False, 209408.0, 104704.0),
+        ("full", True, "packed_masked", False, 138368.0, 104704.0),
+    ]
+    for vis, crt, strat, is_causal, flops_3d, flops_2d_sep in modes:
+        kw = dict(visibility=vis, context_reads_target=crt)
+        ref_kw = dict(strategy=strat, causal=is_causal, skip_final_prefix_mlp=True)
+        (p_one,) = plan_execution([PredictionRelation("s", "ctx", "tgt", ctx, tgt_3d, **kw)])
+        c_one = estimate_plan_cost(p_one, **shape)
+        assert c_one == estimate_branch_attention_cost(B, C, M, K, D, depth, **ref_kw)
+        assert c_one.forward_flops == pytest.approx(flops_3d)
+
+        for srcs in ((ctx, ctx), (ctx.clone(), ctx.clone())):
+            (p_grp,) = plan_execution([
+                PredictionRelation(f"g{i}", "ctx", "tgt", s, tgt_3d, **kw)
+                for i, s in enumerate(srcs)
+            ])
+            c_grp = estimate_plan_cost(p_grp, **shape)
+            assert c_grp == estimate_branch_attention_cost(B * 2, C, M, K, D, depth, **ref_kw)
+            assert c_grp.forward_flops == pytest.approx(2.0 * flops_3d)
+
+        (p_sep,) = plan_execution([
+            PredictionRelation(f"d{i}", "ctx", "tgt", ctx.clone(), tgt_2d, **kw) for i in range(2)
+        ])
+        c_sep = estimate_plan_cost(p_sep, **shape)
+        assert c_sep == estimate_branch_attention_cost(B * 2, C, M, 1, D, depth, **ref_kw)
+        assert c_sep.forward_flops == pytest.approx(flops_2d_sep)
+
+    # Dimension cross-checks against present indices on the first relation.
+    (p3d,) = plan_execution([PredictionRelation("p3", "ctx", "tgt", None, tgt_3d)])
+    (p2d,) = plan_execution([PredictionRelation("p2", "ctx", "tgt", ctx, tgt_2d)])
+    (p4d,) = plan_execution([
+        PredictionRelation("p4", "ctx", "tgt", ctx, torch.zeros(B, 1, K, M, dtype=torch.long))
+    ])
+    for plan_bad, bad_kw, match in [
+        (p2d, {"batch_size": B + 1}, "source_indices"),
+        (p2d, {"prefix_len": C + 1}, "source_indices"),
+        (p2d, {"branch_len": M + 1}, "target_indices"),
+        (p3d, {"batch_size": B + 1}, "target_indices"),
+        (p3d, {"branch_len": M + 1}, "target_indices"),
+        (p4d, {}, "target_indices"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            estimate_plan_cost(plan_bad, **{**shape, **bad_kw})
+    empty_plan = type(p2d)((), "single", "isolated", False, False, False, False, False, True, None)
+    with pytest.raises(ValueError, match="relations"):
+        estimate_plan_cost(empty_plan, **shape)

@@ -301,26 +301,39 @@ def estimate_plan_cost(
     mlp_ratio: float = 4.0,
     bytes_per_elem: int = 2,
 ) -> TransformerCost:
-    """Estimate Transformer cost directly from an `ExecutionPlan` without restating flags.
+    """Estimate ideal Transformer cost directly from an `ExecutionPlan` without restating flags.
 
-    Maps `plan.strategy`, `len(plan.relations)`, `plan.causal_prefix`, and
-    `plan.can_skip_final_prefix_mlp` to `estimate_branch_attention_cost`.
+    Maps visibility, `context_reads_target`, source sharing, 2D/3D target layout, `causal_prefix`,
+    and `can_skip_final_prefix_mlp` to ideal analytical (not physical kernel) costs.
     """
     if not isinstance(plan, ExecutionPlan):
         raise TypeError(f"Expected ExecutionPlan, got {type(plan).__name__}.")
-    if plan.strategy == "shared_prefix":
-        cost_strategy = "shared_prefix"
-    elif plan.strategy == "folded_batch":
-        cost_strategy = "folded_batch"
-    elif plan.strategy == "joint":
+    if not plan.relations:
+        raise ValueError("ExecutionPlan.relations must be non-empty.")
+    first = plan.relations[0]
+    src_idx, tgt_idx = first.source_indices, first.target_indices
+    if src_idx is not None and src_idx.shape != (batch_size, prefix_len):
+        raise ValueError(f"source_indices {tuple(src_idx.shape)} != ({batch_size}, {prefix_len}).")
+    eff_batch, num_branches = batch_size, len(plan.relations)
+    if tgt_idx is not None and tgt_idx.ndim == 3:
+        if (tgt_idx.shape[0], tgt_idx.shape[2]) != (batch_size, branch_len):
+            raise ValueError(
+                f"target_indices {tuple(tgt_idx.shape)} != ({batch_size}, K, {branch_len})."
+            )
+        eff_batch, num_branches = batch_size * len(plan.relations), tgt_idx.shape[1]
+    elif tgt_idx is not None and tgt_idx.shape != (batch_size, branch_len):
+        raise ValueError(f"target_indices {tuple(tgt_idx.shape)} != ({batch_size}, {branch_len}).")
+    elif not all(r.source_indices is src_idx for r in plan.relations):
+        eff_batch, num_branches = batch_size * len(plan.relations), 1
+    if plan.visibility == "full":
         cost_strategy = "packed_masked"
     else:
         cost_strategy = "folded_batch" if plan.context_reads_target else "shared_prefix"
     return estimate_branch_attention_cost(
-        batch_size=batch_size,
+        batch_size=eff_batch,
         prefix_len=prefix_len,
         branch_len=branch_len,
-        num_branches=len(plan.relations),
+        num_branches=num_branches,
         dim=dim,
         depth=depth,
         strategy=cost_strategy,
