@@ -164,10 +164,18 @@ class MaskedPredictor(nn.Module):
             error_msgs,
         )
 
-    def _run_transformer(self, x: torch.Tensor, ctx_len: int) -> torch.Tensor:
+    def _run_transformer(
+        self, x: torch.Tensor, ctx_len: int, *, num_target_blocks: int = 1
+    ) -> torch.Tensor:
         """Run Transformer blocks on `(B_eff, Mc + Mt, D_p)` and project `(B_eff, Mt, D)`."""
-        for blk in self.blocks:
-            x = blk(x)
+        for i, blk in enumerate(self.blocks):
+            # Skip the final MLP on K copies of the context. Keep single-block GEMM shapes
+            # unchanged for bitwise compatibility with legacy predictors.
+            if num_target_blocks > 1 and i == len(self.blocks) - 1:
+                x = blk(x, output_start=ctx_len)
+                ctx_len = 0
+            else:
+                x = blk(x)
         return self.out_proj(self.norm(x[:, ctx_len:]))
 
     def _predict_single(
@@ -200,12 +208,11 @@ class MaskedPredictor(nn.Module):
         flat_idx = tgt_blocks.reshape(B, K * M_blk)  # (B, K * Mb)
         tgt_idx_exp = flat_idx.unsqueeze(-1).expand(-1, -1, D_p)
         tgt_pos = torch.gather(pos, 1, tgt_idx_exp)  # (B, K * Mb, D_p)
-        tgt_emb = (mask_token + tgt_pos).reshape(B * K, M_blk, D_p)  # (B * K, Mb, D_p)
-        ctx_rep = (
-            ctx_emb.unsqueeze(1).expand(-1, K, -1, -1).reshape(B * K, M_ctx, D_p)
-        )  # (B * K, Mc, D_p)
-        x = torch.cat([ctx_rep, tgt_emb], dim=1)  # (B * K, Mc + Mb, D_p)
-        out = self._run_transformer(x, M_ctx)  # (B * K, Mb, D)
+        tgt_emb = (mask_token + tgt_pos).reshape(B, K, M_blk, D_p)
+        # Keep the context as a broadcast view until cat. Flattening B and K first copies it.
+        ctx_rep = ctx_emb.unsqueeze(1).expand(-1, K, -1, -1)  # (B, K, Mc, D_p)
+        x = torch.cat([ctx_rep, tgt_emb], dim=2).flatten(0, 1)  # (B * K, Mc + Mb, D_p)
+        out = self._run_transformer(x, M_ctx, num_target_blocks=K)  # (B * K, Mb, D)
         return out.reshape(B, K, M_blk, -1)  # (B, K, Mb, D)
 
     def forward(

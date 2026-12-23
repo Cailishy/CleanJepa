@@ -181,8 +181,10 @@ class TransformerBlock(nn.Module):
         x: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
         rope: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        output_start: int = 0,
     ) -> torch.Tensor:
-        """Apply one Transformer block: `(B, N, D) -> (B, N, D)`."""
+        """Attend over all tokens and return the suffix (B, N - output_start, D)."""
         B, N, D = x.shape
         h = self.norm1(x)
         qkv = self.qkv(h).reshape(B, N, 3, self.heads, self.dim_head).permute(2, 0, 3, 1, 4)
@@ -197,6 +199,8 @@ class TransformerBlock(nn.Module):
         drop = self.drop if self.training else 0.0
         attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=drop)
         x = x + self.proj(attn.transpose(1, 2).reshape(B, N, D))
+        if output_start:
+            x = x[:, output_start:]
         x = x + self.mlp(self.norm2(x))
         return x
 

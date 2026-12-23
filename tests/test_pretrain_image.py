@@ -502,9 +502,13 @@ def test_pretrain_image_resume_into_wsd_cooldown_from_empty_objective_extra(tmp_
     assert (stage2_dir / "epoch_02.pt").is_file()
 
 
-@pytest.mark.parametrize("method", ["ijepa", "lejepa", "rdmreg"])
+@pytest.mark.parametrize(
+    "method, independent", [("ijepa", False), ("ijepa", True), ("lejepa", False), ("rdmreg", False)]
+)
 @pytest.mark.parametrize("amp", ["none", "bf16"])
-def test_bench_speed_image_pretrain_smoke(tmp_path: Path, method: str, amp: str) -> None:
+def test_bench_speed_image_pretrain_smoke(
+    tmp_path: Path, method: str, independent: bool, amp: str
+) -> None:
     out = tmp_path / f"bench_{method}_{amp}.json"
     argv = [
         "--mode",
@@ -548,10 +552,13 @@ def test_bench_speed_image_pretrain_smoke(tmp_path: Path, method: str, amp: str)
         "--out",
         str(out),
     ]
+    if independent:
+        argv.append("--independent-targets")
     _load_recipe("bench_speed").main(argv)
     result = json.loads(out.read_text(encoding="utf-8"))
     assert result["mode"] == "image_pretrain"
     assert result["method"] == method
+    assert result["config"]["independent_targets"] is independent
     assert result["p10_ms"] <= result["median_ms"] <= result["p90_ms"]
     assert result["images_per_s"] > 0.0
     assert result["params_m"] >= 0.0

@@ -1165,6 +1165,15 @@ def test_masked_predictor_per_block_isolation_and_zero_cross_block_gradient():
         assert pred.pos_embed.grad[:, 4:7].abs().sum().item() > 0.0
         assert torch.allclose(ctx_in.grad, expected_ctx_grad, atol=1e-6)
 
+    # The last MLP sees only targets, but both blocks still contribute to the context gradient.
+    (grad_b,) = torch.autograd.grad(pred(ctx_ref, ctx_idx, blk_b).sum(), ctx_ref)
+    lengths = []
+    with pred.blocks[-1].mlp.register_forward_pre_hook(lambda _, args: lengths.append(args[0].size(1))):
+        both = pred(ctx_ref, ctx_idx, tgt_3d)
+    assert lengths == [blk_a.size(1)]
+    (grad_both,) = torch.autograd.grad((both[:, 0] + 2 * both[:, 1]).sum(), ctx_ref)
+    torch.testing.assert_close(grad_both, expected_ctx_grad + 2 * grad_b, atol=1e-6, rtol=1e-5)
+
     # Sanity check: in joint mode, loss on block A DOES leak nonzero gradient into block B's slots.
     pred.zero_grad(set_to_none=True)
     pred(ctx, ctx_idx, [blk_a, blk_b], independent_targets=False)[0].sum().backward()

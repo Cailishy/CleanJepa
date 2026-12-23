@@ -151,6 +151,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="image_pretrain ijepa: target blocks per image.",
     )
     p.add_argument(
+        "--independent-targets",
+        action="store_true",
+        help="image_pretrain ijepa: predict each target block separately as in ijepa_vit_b.yaml.",
+    )
+    p.add_argument(
         "--fixed-context-len",
         type=int,
         default=None,
@@ -259,6 +264,7 @@ def _benchmark_image_pretrain(
         )
         min_keep = min(10, max(1, encoder.num_patches // 4))
         k_targets = max(1, args.num_targets)
+        num_target_blocks = k_targets if args.independent_targets else None
         keep_floor = min(max(1, min_keep), max(1, encoder.num_patches - k_targets))
         max_mb = max(1, (encoder.num_patches - keep_floor) // k_targets)
         default_mb = min(max(1, int(round(encoder.num_patches * 0.15))), max_mb)
@@ -294,7 +300,7 @@ def _benchmark_image_pretrain(
                 tgt = torch.gather(h, 1, tgt_idx.unsqueeze(-1).expand(-1, -1, h.size(-1)))
             with _autocast_ctx(device, dtype, use_amp):
                 ctx = enc_run(pixels, mask_indices=ctx_idx, return_tokens="patches")
-                pred = pred_run(ctx, ctx_idx, tgt_idx)
+                pred = pred_run(ctx, ctx_idx, tgt_idx, num_target_blocks=num_target_blocks)
                 loss = F.smooth_l1_loss(pred.float(), tgt)
             optimizer.zero_grad(set_to_none=True)
             if scaler is not None and scaler.is_enabled():
