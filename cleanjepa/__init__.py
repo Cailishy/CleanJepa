@@ -227,6 +227,18 @@ from cleanjepa.regularizers import (
     register_objective,
 )
 
+# Prediction relations (CleanJepa 2.0)
+from cleanjepa.relations import (
+    VALID_VISIBILITIES,
+    EquivalenceCheck,
+    PredictionGraph,
+    PredictionRelation,
+    VisibilityCheck,
+    check_step_equivalence,
+    check_visibility,
+    visibility_attention_mask,
+)
+
 # Result files
 from cleanjepa.results import load_results, make_result, paired_p, summarize, wilson, write_result
 
@@ -432,6 +444,15 @@ __all__ = [
     # Provenance
     "file_fingerprint",
     "run_metadata",
+    # Prediction relations (CleanJepa 2.0)
+    "VALID_VISIBILITIES",
+    "EquivalenceCheck",
+    "PredictionGraph",
+    "PredictionRelation",
+    "VisibilityCheck",
+    "check_step_equivalence",
+    "check_visibility",
+    "visibility_attention_mask",
     # Regularizers
     "DSReg",
     "EMAEncoder",

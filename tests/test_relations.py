@@ -1,0 +1,229 @@
+"""Known-answer tests for CleanJepa 2.0 prediction relations, graphs, visibility, and equivalence."""
+
+from __future__ import annotations
+
+import copy
+
+import pytest
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from cleanjepa import (
+    EMAEncoder,
+    JEPAWorldModel,
+    MaskedPredictor,
+    PredictionGraph,
+    PredictionRelation,
+    SIGReg,
+    ViTEncoder,
+    check_step_equivalence,
+    check_visibility,
+    visibility_attention_mask,
+)
+
+
+def test_prediction_relation_and_graph_validation_and_grouping() -> None:
+    ctx = torch.tensor([[0, 1, 2], [3, 4, 5]])
+    t0 = torch.tensor([[6, 7], [8, 9]])
+    t1 = torch.tensor([[10, 11], [12, 13]])
+    t_var = torch.tensor([[10, 11, 12], [13, 14, 15]])
+
+    r0 = PredictionRelation("b0", "ctx", "tgt", ctx, t0, group="targets", visibility="isolated")
+    r1 = PredictionRelation("b1", "ctx", "tgt", ctx, t1, group="targets", visibility="isolated")
+    r_diff_len = PredictionRelation("b2", "ctx", "tgt", ctx, t_var, group="targets", visibility="isolated")
+    r_joint = PredictionRelation("b3", "ctx", "tgt", ctx, t0, group="targets", visibility="full")
+
+    graph = PredictionGraph((r0, r1, r_diff_len, r_joint))
+    assert graph.nodes() == ("ctx", "tgt")
+    assert graph.by_name("b1") is r1
+    groups = graph.batch_groups()
+    assert [[r.name for r in g] for g in groups] == [["b0", "b1"], ["b2"], ["b3"]]
+
+    with pytest.raises(KeyError, match="missing"):
+        graph.by_name("missing")
+    with pytest.raises(ValueError, match="visibility"):
+        PredictionRelation("bad", "a", "b", visibility="invalid")
+    with pytest.raises(TypeError, match="integer tensor"):
+        PredictionRelation("bad_idx", "a", "b", source_indices=torch.zeros(2, 3))
+    with pytest.raises(ValueError, match="at least 2 dims"):
+        PredictionRelation("bad_1d", "a", "b", source_indices=torch.tensor([0, 1]))
+    with pytest.raises(ValueError, match="Duplicate relation name"):
+        PredictionGraph((r0, r0))
+    with pytest.raises(ValueError, match="at least one"):
+        PredictionGraph(())
+
+
+def test_visibility_attention_mask_known_answer_matrices() -> None:
+    # 2 context tokens + two target blocks of sizes 2 and 1 -> L = 5
+    iso = visibility_attention_mask(2, [2, 1], visibility="isolated")
+    expected_iso = torch.tensor(
+        [
+            [True, True, False, False, False],  # ctx 0 -> ctx only
+            [True, True, False, False, False],  # ctx 1 -> ctx only
+            [True, True, True, True, False],    # blk 0 tok 0 -> ctx + blk 0
+            [True, True, True, True, False],    # blk 0 tok 1 -> ctx + blk 0
+            [True, True, False, False, True],   # blk 1 tok 0 -> ctx + blk 1
+        ]
+    )
+    assert torch.equal(iso, expected_iso)
+
+    causal = visibility_attention_mask(0, 4, visibility="causal")
+    assert torch.equal(causal, torch.tril(torch.ones(4, 4, dtype=torch.bool)))
+
+    full = visibility_attention_mask(1, [2, 1], visibility="full")
+    assert torch.equal(full, torch.ones(4, 4, dtype=torch.bool))
+
+    with pytest.raises(ValueError, match="context_len"):
+        visibility_attention_mask(-1, 2, visibility="full")
+    with pytest.raises(ValueError, match="Total sequence length"):
+        visibility_attention_mask(0, 0, visibility="causal")
+
+
+def test_masked_prediction_isolation_and_loop_vs_batch_equivalence() -> None:
+    torch.manual_seed(0)
+    B, M, K, Mb, D = 3, 4, 3, 2, 16
+    enc = ViTEncoder(img_size=16, patch_size=4, embed_dim=D, depth=1, heads=2, use_cls_token=False)
+    teacher = EMAEncoder(enc)
+    pred = MaskedPredictor(16, enc_dim=D, pred_dim=16, depth=2, heads=2, pos_embed_type="sincos")
+
+    images = torch.randn(B, 3, 16, 16)
+    order = torch.stack([torch.randperm(16) for _ in range(B)])
+    ctx_idx = order[:, :M]
+    tgt_ids = order[:, M : M + K * Mb].reshape(B, K, Mb)
+    changed_ids = tgt_ids.clone()
+    changed_ids[:, 1] = order[:, M + K * Mb : M + K * Mb + Mb]
+
+    with torch.no_grad():
+        target = F.layer_norm(teacher(images, return_tokens="patches"), (D,))
+        target_blocks = target.gather(1, tgt_ids.flatten(1).unsqueeze(-1).expand(-1, -1, D)).reshape(B, K, Mb, D)
+
+    def _loop_step() -> tuple[torch.Tensor, torch.Tensor]:
+        src = enc(images, mask_indices=ctx_idx, return_tokens="patches")
+        out = torch.stack([pred(src, ctx_idx, tgt_ids[:, k]) for k in range(K)], dim=1)
+        return out, F.smooth_l1_loss(out, target_blocks)
+
+    def _batch_step() -> tuple[torch.Tensor, torch.Tensor]:
+        src = enc(images, mask_indices=ctx_idx, return_tokens="patches")
+        out = pred(src, ctx_idx, tgt_ids, independent_targets=True)
+        return out, F.smooth_l1_loss(out, target_blocks)
+
+    eq = check_step_equivalence(_loop_step, _batch_step, [*enc.parameters(), *pred.parameters()])
+    assert eq.passed and eq.max_output_delta < 1e-5 and eq.max_grad_delta < 1e-5
+
+    src0 = enc(images, mask_indices=ctx_idx, return_tokens="patches").detach()
+    iso_check = check_visibility(
+        lambda s, ids: pred(s, ctx_idx, ids, independent_targets=True)[:, 0],
+        (src0, tgt_ids),
+        (src0, changed_ids),
+        grad_input_index=0,
+    )
+    assert iso_check.passed
+    assert iso_check.max_output_delta < 1e-6 and iso_check.max_grad_delta is not None and iso_check.max_grad_delta < 1e-6
+
+    # Control: letting target blocks attend to each other changes block 0 output and source gradient.
+    joint_control = check_visibility(
+        lambda s, ids: pred(s, ctx_idx, ids, independent_targets=False)[:, 0],
+        (src0, tgt_ids),
+        (src0, changed_ids),
+        grad_input_index=0,
+    )
+    assert not joint_control.passed
+    assert joint_control.max_output_delta > 1e-4 and joint_control.max_grad_delta is not None and joint_control.max_grad_delta > 1e-4
+
+
+def test_multiview_isolation_and_multistep_resume_dynamics() -> None:
+    torch.manual_seed(7)
+    B, V, in_dim, D = 6, 3, 12, 16
+    views = torch.randn(B, V, in_dim)
+    views_pert = views.clone()
+    views_pert[:, 2] = torch.randn_like(views[:, 2])
+
+    clean_enc = nn.Sequential(nn.Linear(in_dim, D), nn.LayerNorm(D), nn.GELU())
+    bn_enc = nn.Sequential(nn.Linear(in_dim, D), nn.BatchNorm1d(D), nn.GELU())
+
+    assert check_visibility(lambda x: clean_enc(x)[:, 0], (views,), (views_pert,), grad_input_index=0).passed
+    assert not check_visibility(
+        lambda x: bn_enc(x.reshape(B * V, in_dim)).reshape(B, V, D)[:, 0],
+        (views,),
+        (views_pert,),
+        grad_input_index=0,
+    ).passed
+
+    # Direction 2: multi-step parameter updates match across an explicit checkpoint + resume split.
+    sigreg = SIGReg(num_proj=32)
+
+    def _step(model: nn.Module, opt: torch.optim.Optimizer, step_idx: int) -> None:
+        torch.manual_seed(100 + step_idx)
+        opt.zero_grad(set_to_none=True)
+        z = model(views)
+        loss = (z - z.mean(dim=1, keepdim=True)).square().mean() + 0.05 * sigreg(z)
+        loss.backward()
+        opt.step()
+
+    m_full = copy.deepcopy(clean_enc)
+    opt_full = torch.optim.AdamW(m_full.parameters(), lr=1e-2)
+    for s in range(4):
+        _step(m_full, opt_full, s)
+
+    m_part = copy.deepcopy(clean_enc)
+    opt_part = torch.optim.AdamW(m_part.parameters(), lr=1e-2)
+    for s in range(2):
+        _step(m_part, opt_part, s)
+    saved_model = copy.deepcopy(m_part.state_dict())
+    saved_opt = copy.deepcopy(opt_part.state_dict())
+
+    m_resumed = copy.deepcopy(clean_enc)
+    m_resumed.load_state_dict(saved_model)
+    opt_resumed = torch.optim.AdamW(m_resumed.parameters(), lr=1e-2)
+    opt_resumed.load_state_dict(saved_opt)
+    for s in range(2, 4):
+        _step(m_resumed, opt_resumed, s)
+
+    for p_ref, p_res in zip(m_full.parameters(), m_resumed.parameters(), strict=True):
+        torch.testing.assert_close(p_res, p_ref, atol=1e-6, rtol=1e-6)
+
+
+def test_action_conditioned_causal_visibility_and_leak_detection() -> None:
+    torch.manual_seed(3)
+    enc = ViTEncoder(img_size=16, patch_size=8, embed_dim=16, depth=1, heads=2)
+    wm = JEPAWorldModel(
+        enc,
+        action_dim=2,
+        embed_dim=16,
+        history_size=4,
+        predictor_depth=1,
+        predictor_heads=2,
+        predictor_dim_head=8,
+        predictor_mlp_dim=32,
+        projector_hidden_dim=32,
+        dropout=0.0,
+    ).eval()
+
+    B, T = 3, 4
+    pixels = torch.randn(B, T, 3, 16, 16)
+    actions = torch.randn(B, T - 1, 2)
+    pixels_future = pixels.clone()
+    pixels_future[:, 2:] = torch.randn_like(pixels[:, 2:])
+    actions_future = actions.clone()
+    actions_future[:, 2:] = torch.randn_like(actions[:, 2:])
+
+    # In eval mode (running BN stats), JEPAWorldModel's causal ARPredictor must be strictly causal.
+    causal_ok = check_visibility(
+        lambda px, act: wm.predict(wm.encode_pixels(px[:, :-1]), wm.encode_actions(act))[:, :2],
+        (pixels, actions),
+        (pixels_future, actions_future),
+        grad_input_index=0,
+    )
+    assert causal_ok.passed
+
+    # Control: in training mode with pooled BatchNorm across (B*T), perturbing future pixels leaks into step 0!
+    wm.train()
+    pooled_bn_leak = check_visibility(
+        lambda px, act: wm.predict(wm.encode_pixels(px[:, :-1]), wm.encode_actions(act))[:, :2],
+        (pixels, actions),
+        (pixels_future, actions_future),
+        grad_input_index=0,
+    )
+    assert not pooled_bn_leak.passed
+    assert pooled_bn_leak.max_output_delta > 1e-4
