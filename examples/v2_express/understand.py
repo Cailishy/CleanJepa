@@ -5,7 +5,8 @@ Demonstrates Directions 3 & 4 of `ROADMAP.md` on ordinary PyTorch training loops
    alongside target variance, normalized error, effective rank, and gradient norms.
 2. **Cost & bottleneck sweep**: profiles explicit training stages (`encode`, `predict`, `loss`,
    `backward`, `step`) across target block counts `K in (1, 2, 4, 8)`, identifies the limiting
-   stage, and compares measured scaling against `estimate_transformer_cost`.
+   stage, and compares measured scaling against `estimate_plan_cost` and
+   `estimate_branch_attention_cost`.
 
 Run on CPU or CUDA:
     python examples/v2_express/understand.py --device cpu

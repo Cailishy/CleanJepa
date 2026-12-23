@@ -3,10 +3,11 @@
 Compares four forward+backward execution paths driven by `plan_execution` and Layer 2 primitives:
 - `loop`: explicit `K`-pass reference over `[prefix, branch_k]`.
 - `folded`: folded batch `(B * K, C + M, D)` (`K * (C + M)^2` attention).
-- `packed_masked`: dense single-sequence `(B, C + K * M, D)` with a `(C + KM) x (C + KM)` boolean
-  mask (`(C + K * M)^2` attention, exposing the quadratic `K(K - 1)M^2` cross-branch waste).
+- `packed_masked`: single-pass packed `(B, C + K * M, D)` SDPA via
+  `execute_branch_transformer(..., backend="packed")` with `visibility_attention_mask` and
+  final-layer prefix skip (zero `K`-way KV expansion; fastest for moderate `C + KM`).
 - `shared_prefix`: exact `O(C^2 + K(CM + M^2))` two-phase execution via
-  `execute_branch_transformer` / `shared_prefix_sdpa`, eligible only when `plan_execution`
+  `execute_branch_transformer(..., backend="sdpa")`, eligible only when `plan_execution`
   verifies `can_share_prefix=True` (`"isolated"` or `"causal"` with `context_reads_target=False`).
   Bidirectional per-block I-JEPA (`visibility="full"` here, i.e. `context_reads_target=True`) lets
   context tokens attend to their own targets, so `plan_execution` keeps it on `folded_batch`.
@@ -160,17 +161,15 @@ def verify_and_benchmark_workload(
     flops_ratio: float | None = None
 
     if not ctx_reads_tgt:
-        packed_mask = visibility_attention_mask(
-            prefix_len, [branch_len] * num_branches, visibility=visibility, device=device
-        )
 
         def _packed_masked_forward(p: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-            x = torch.cat([p, b.flatten(1, 2)], dim=1)  # (B, C + K * M, D)
-            return model(x, packed_mask)[:, prefix_len:].reshape_as(b)
+            return execute_branch_transformer(
+                model.layers, p, b, plan=plan, backend="packed", norm=model.out_norm
+            )
 
         def _shared_prefix_forward(p: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
             return execute_branch_transformer(
-                model.layers, p, b, plan=plan, norm=model.out_norm
+                model.layers, p, b, plan=plan, backend="sdpa", norm=model.out_norm
             )
 
         alternatives["packed_masked"] = _packed_masked_forward
@@ -185,7 +184,7 @@ def verify_and_benchmark_workload(
             depth,
             strategy="packed_masked",
             causal=is_causal,
-            skip_final_prefix_mlp=False,
+            skip_final_prefix_mlp=plan.can_skip_final_prefix_mlp,
         )
         shared_cost = estimate_branch_attention_cost(
             batch_size,

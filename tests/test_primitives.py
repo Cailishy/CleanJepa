@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import pytest
 import torch
 import torch.nn.functional as F
@@ -19,10 +17,13 @@ from cleanjepa import (
     VISReg,
     check_step_equivalence,
     check_visibility,
+    plan_execution,
     visibility_attention_mask,
 )
 from cleanjepa.models.vit import TransformerBlock
 from cleanjepa.primitives import (
+    VALID_ATTENTION_BACKENDS,
+    _resolve_shared_prefix_backend,
     encode_once_and_gather,
     execute_branch_transformer,
     gather_tokens,
@@ -76,9 +77,9 @@ def _naive_branch_prefix_sdpa(
     return out_p, torch.stack(outs, dim=1)
 
 
-@pytest.mark.parametrize("causal_prefix,causal_branches", [(False, False), (True, True)])
+@pytest.mark.parametrize("causal_prefix,causal_branches", [(False, False), (True, True), (True, False)])
 @pytest.mark.parametrize("prefix_len", [7, 0])
-@pytest.mark.parametrize("backend", ["sdpa", "auto"])
+@pytest.mark.parametrize("backend", ["sdpa", "packed", "auto"])
 def test_shared_prefix_sdpa_forward_and_all_six_gradients(
     causal_prefix: bool,
     causal_branches: bool,
@@ -254,12 +255,16 @@ def _reference_k_loop_transformer(
 )
 @pytest.mark.parametrize("depth", [1, 3])
 @pytest.mark.parametrize("skip_final", [True, False])
+@pytest.mark.parametrize("backend", ["auto", "packed", "sdpa"])
 def test_execute_branch_transformer_equivalence_all_modes(
     visibility: str,
     context_reads_target: bool,
     depth: int,
     skip_final: bool,
+    backend: str,
 ) -> None:
+    if context_reads_target and backend != "auto":
+        return
     torch.manual_seed(2)
     B, C, K, M, D = 2, 6, 3, 4, 16
     blocks = nn.ModuleList(TransformerBlock(D, heads=4, mlp_ratio=2.0) for _ in range(depth))
@@ -290,6 +295,7 @@ def test_execute_branch_transformer_equivalence_all_modes(
             visibility=visibility,
             context_reads_target=context_reads_target,
             skip_final_prefix_mlp=skip_final,
+            backend=backend,
             norm=norm,
             out_proj=out_proj,
         )
@@ -299,6 +305,60 @@ def test_execute_branch_transformer_equivalence_all_modes(
     assert eq.passed
     assert eq.max_output_delta < 1e-5
     assert eq.max_grad_delta < 1e-5
+
+
+def test_execute_branch_transformer_packed_vs_sdpa_and_auto_dispatch() -> None:
+    assert VALID_ATTENTION_BACKENDS == ("auto", "packed", "sdpa", "triton")
+    # Deterministic auto-dispatch policy.
+    assert _resolve_shared_prefix_backend(
+        "auto", prefix_len=128, num_branches=8, branch_len=16, is_cuda=False
+    ) == "packed"
+    assert _resolve_shared_prefix_backend(
+        "auto", prefix_len=256, num_branches=8, branch_len=64, is_cuda=False
+    ) == "packed"
+    assert _resolve_shared_prefix_backend(
+        "auto", prefix_len=256, num_branches=16, branch_len=64, is_cuda=False
+    ) == "sdpa"
+    assert _resolve_shared_prefix_backend(
+        "auto", prefix_len=64, num_branches=1, branch_len=16, is_cuda=False
+    ) == "sdpa"
+    assert _resolve_shared_prefix_backend(
+        "auto", prefix_len=0, num_branches=4, branch_len=16, is_cuda=False
+    ) == "sdpa"
+    assert _resolve_shared_prefix_backend(
+        "sdpa", prefix_len=128, num_branches=8, branch_len=16, is_cuda=False
+    ) == "sdpa"
+
+    # Direct packed vs sdpa parity for both C > 0 and C == 0.
+    torch.manual_seed(9)
+    for prefix_len in (6, 0):
+        B, K, M, D = 2, 3, 4, 16
+        blocks = nn.ModuleList(TransformerBlock(D, heads=4, mlp_ratio=2.0) for _ in range(2))
+        prefix = torch.randn(B, prefix_len, D, requires_grad=True)
+        branches = torch.randn(B, K, M, D, requires_grad=True)
+        targets = torch.randn(B, K, M, D)
+        tracked = [*blocks.parameters(), prefix, branches]
+
+        def _run_backend(
+            vis: str,
+            backend: str,
+            blks: nn.ModuleList = blocks,
+            pref: torch.Tensor = prefix,
+            br: torch.Tensor = branches,
+            tgt: torch.Tensor = targets,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            out = execute_branch_transformer(blks, pref, br, visibility=vis, backend=backend)
+            return out, F.mse_loss(out, tgt)
+
+        for vis in ("isolated", "causal"):
+            eq = check_step_equivalence(
+                lambda v=vis, fn=_run_backend: fn(v, "sdpa"),
+                lambda v=vis, fn=_run_backend: fn(v, "packed"),
+                tracked,
+                atol=1e-5,
+                rtol=1e-4,
+            )
+            assert eq.passed, (prefix_len, vis, eq)
 
 
 def test_execute_branch_transformer_visibility_and_leak_control() -> None:
@@ -311,15 +371,17 @@ def test_execute_branch_transformer_visibility_and_leak_control() -> None:
     branches_pert[:, 1] = torch.randn_like(branches[:, 1])
 
     for vis, ctx_reads in [("isolated", False), ("causal", False), ("isolated", True)]:
-        res = check_visibility(
-            lambda p, b, v=vis, c=ctx_reads: execute_branch_transformer(
-                blocks, p, b, visibility=v, context_reads_target=c
-            )[:, 0],
-            (prefix, branches),
-            (prefix, branches_pert),
-            grad_input_index=0,
-        )
-        assert res.passed
+        backends = ("packed", "sdpa") if not ctx_reads else ("auto",)
+        for backend in backends:
+            res = check_visibility(
+                lambda p, b, v=vis, c=ctx_reads, bk=backend: execute_branch_transformer(
+                    blocks, p, b, visibility=v, context_reads_target=c, backend=bk
+                )[:, 0],
+                (prefix, branches),
+                (prefix, branches_pert),
+                grad_input_index=0,
+            )
+            assert res.passed, (vis, ctx_reads, backend)
 
     # Deliberate leak control: visibility="full" couples branch 1 into branch 0 and prefix grad.
     leak = check_visibility(
@@ -354,21 +416,6 @@ def test_execute_branch_transformer_visibility_and_leak_control() -> None:
     assert not iso_future_leak.passed
 
 
-@dataclass(frozen=True)
-class _PlanStub:
-    """Matches Layer 1 `ExecutionPlan` schema without depending on unmerged files."""
-
-    strategy: str
-    visibility: str
-    context_reads_target: bool
-    can_share_prefix: bool
-    can_skip_final_prefix_mlp: bool
-    causal_prefix: bool
-    causal_branches: bool
-    stop_gradient_target: bool
-    stat_axes: tuple[int, ...] | None
-
-
 def test_execute_branch_transformer_accepts_execution_plan_and_custom_block() -> None:
     torch.manual_seed(4)
     B, C, K, M, D = 2, 5, 3, 3, 16
@@ -401,16 +448,17 @@ def test_execute_branch_transformer_accepts_execution_plan_and_custom_block() ->
     blocks = nn.ModuleList(_CustomBlock(D, num_heads=4) for _ in range(2))
     prefix = torch.randn(B, C, D, requires_grad=True)
     branches = torch.randn(B, K, M, D, requires_grad=True)
-    plan = _PlanStub(
-        strategy="shared_prefix",
-        visibility="causal",
-        context_reads_target=False,
-        can_share_prefix=True,
-        can_skip_final_prefix_mlp=True,
-        causal_prefix=True,
-        causal_branches=True,
-        stop_gradient_target=True,
-        stat_axes=None,
+    (plan,) = plan_execution(
+        [
+            PredictionRelation(
+                name=f"branch_{k}",
+                source="history",
+                target="future",
+                group="rollouts",
+                visibility="causal",
+            )
+            for k in range(K)
+        ]
     )
 
     out_plan = execute_branch_transformer(blocks, prefix, branches, plan=plan)
@@ -427,7 +475,9 @@ def test_execute_branch_transformer_token_counts_verify_prefix_reuse_and_final_s
     prefix = torch.randn(B, C, D)
     branches = torch.randn(B, K, M, D)
 
-    def _count_mlp_tokens(visibility: str, context_reads_target: bool) -> list[int]:
+    def _count_mlp_tokens(
+        visibility: str, context_reads_target: bool, backend: str = "auto"
+    ) -> list[int]:
         counts = [0, 0]
         hooks = []
         for idx, blk in enumerate(blocks):
@@ -446,15 +496,17 @@ def test_execute_branch_transformer_token_counts_verify_prefix_reuse_and_final_s
                 visibility=visibility,
                 context_reads_target=context_reads_target,
                 skip_final_prefix_mlp=True,
+                backend=backend,
             )
         finally:
             for h in hooks:
                 h.remove()
         return counts
 
-    # Shared-prefix: layer 0 processes B*(C + K*M), final layer skips B*C prefix tokens.
-    assert _count_mlp_tokens("isolated", False) == [B * (C + K * M), B * K * M]
-    assert _count_mlp_tokens("causal", False) == [B * (C + K * M), B * K * M]
+    # Shared-prefix (both packed and two-phase sdpa): layer 0 processes B*(C + K*M), final skips B*C.
+    for backend in ("packed", "sdpa"):
+        assert _count_mlp_tokens("isolated", False, backend) == [B * (C + K * M), B * K * M]
+        assert _count_mlp_tokens("causal", False, backend) == [B * (C + K * M), B * K * M]
     # Folded-batch: layer 0 processes B*K*(C + M), final layer skips B*K*C dead prefix tokens.
     assert _count_mlp_tokens("isolated", True) == [B * K * (C + M), B * K * M]
     # Joint: layer 0 processes B*(C + K*M), final layer skips B*C dead prefix tokens.

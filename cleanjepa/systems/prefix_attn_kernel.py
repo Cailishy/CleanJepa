@@ -382,6 +382,36 @@ def _validate_branch_prefix_inputs(
         )
 
 
+def _fused_branch_prefix_attention_unchecked(
+    q_b: torch.Tensor,
+    k_p: torch.Tensor,
+    v_p: torch.Tensor,
+    k_b: torch.Tensor,
+    v_b: torch.Tensor,
+    *,
+    causal_branches: bool = False,
+    use_triton: bool = True,
+) -> torch.Tensor:
+    """Internal dispatch for already-validated branch-over-prefix tensors."""
+    B, K, _, M, Dh = q_b.shape
+    C = k_p.size(2)
+    if B == 0 or K == 0 or M == 0:
+        return torch.empty_like(q_b)
+
+    if (
+        use_triton
+        and HAS_TRITON
+        and q_b.is_cuda
+        and C > 0
+        and Dh in _TRITON_HEAD_DIMS
+        and q_b.dtype in _TRITON_DTYPES
+    ):
+        return _FusedBranchPrefixAttnFn.apply(q_b, k_p, v_p, k_b, v_b, bool(causal_branches))
+    return _branch_prefix_attention_pytorch(
+        q_b, k_p, v_p, k_b, v_b, causal_branches=causal_branches
+    )
+
+
 def fused_branch_prefix_attention(
     q_b: torch.Tensor,
     k_p: torch.Tensor,
@@ -411,20 +441,6 @@ def fused_branch_prefix_attention(
         `(B, K, H, M, Dh)` branch attention outputs.
     """
     _validate_branch_prefix_inputs(q_b, k_p, v_p, k_b, v_b)
-    B, K, _, M, Dh = q_b.shape
-    C = k_p.size(2)
-    if B == 0 or K == 0 or M == 0:
-        return torch.empty_like(q_b)
-
-    if (
-        use_triton
-        and HAS_TRITON
-        and q_b.is_cuda
-        and C > 0
-        and Dh in _TRITON_HEAD_DIMS
-        and q_b.dtype in _TRITON_DTYPES
-    ):
-        return _FusedBranchPrefixAttnFn.apply(q_b, k_p, v_p, k_b, v_b, bool(causal_branches))
-    return _branch_prefix_attention_pytorch(
-        q_b, k_p, v_p, k_b, v_b, causal_branches=causal_branches
+    return _fused_branch_prefix_attention_unchecked(
+        q_b, k_p, v_p, k_b, v_b, causal_branches=causal_branches, use_triton=use_triton
     )

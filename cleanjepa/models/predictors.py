@@ -116,6 +116,7 @@ def _build_masked(cfg: Mapping[str, object]) -> nn.Module:
         norm_eps=float(cfg.get("norm_eps", 1e-5)),
         uniform_power=bool(cfg.get("uniform_power", False)),
         independent_targets=bool(cfg.get("independent_targets", False)),
+        context_reads_target=bool(cfg.get("context_reads_target", True)),
     )
 
 

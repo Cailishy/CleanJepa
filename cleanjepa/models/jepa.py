@@ -300,7 +300,7 @@ class JEPAWorldModel(nn.Module):
             past_actions: Optional raw actions aligned with the shared history prefix.
             branch_emb: Optional `(B, K, T_b, D)` branch state embeddings for teacher-forced
                 multi-branch prediction.
-            backend: Attention backend (`"auto"`, `"sdpa"`, or `"triton"`).
+            backend: Attention backend (`"auto"`, `"packed"`, `"sdpa"`, or `"triton"`).
 
         Returns:
             Predicted latent states of shape `(B, K, D)` (for 3D `branch_actions`) or

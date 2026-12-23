@@ -1646,6 +1646,22 @@ def test_masked_predictor_shared_prefix_and_forward_relations():
             ctx, [PredictionRelation(name="bad", source="ctx", target="tgt", target_indices=tgt_blocks[:, 0])]
         )
 
+    from cleanjepa import build_predictor
+
+    built = build_predictor(
+        {
+            "name": "masked",
+            "num_tokens": N,
+            "enc_dim": D,
+            "pred_dim": Dp,
+            "depth": 2,
+            "heads": 3,
+            "independent_targets": True,
+            "context_reads_target": False,
+        }
+    )
+    assert built.context_reads_target is False
+
 
 def test_ar_predictor_predict_branches_parity_and_isolation():
     from cleanjepa import check_step_equivalence, check_visibility
@@ -1676,7 +1692,7 @@ def test_ar_predictor_predict_branches_parity_and_isolation():
         out = torch.stack(outs, dim=1)
         return out, (out - targets).square().mean()
 
-    for backend in ("sdpa", "auto"):
+    for backend in ("sdpa", "packed", "auto"):
         eq = check_step_equivalence(
             ref_loop,
             lambda b=backend: (

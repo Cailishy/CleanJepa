@@ -273,7 +273,7 @@ class MaskedPredictor(nn.Module):
                 `target_indices`.
             mask_group: Index in `[0, G)` of the mask token used at target positions.
             backend: Attention backend passed to `execute_branch_transformer`
-                (`"auto"`, `"sdpa"`, or `"triton"`).
+                (`"auto"`, `"packed"`, `"sdpa"`, or `"triton"`).
 
         Returns:
             Ordered dict mapping each `rel.name` to its predicted tensor of shape `(B, Mb, D)`
@@ -404,7 +404,7 @@ class MaskedPredictor(nn.Module):
             context_reads_target: Per-call override for `self.context_reads_target`. When `False`,
                 dispatches to shared-prefix `execute_branch_transformer`.
             backend: Attention backend when `context_reads_target=False`
-                (`"auto"`, `"sdpa"`, or `"triton"`).
+                (`"auto"`, `"packed"`, `"sdpa"`, or `"triton"`).
 
         Returns:
             Predicted embeddings matching `tgt_idx`: `(B, Mt, D)`, `(B, K, Mb, D)`, or a list of

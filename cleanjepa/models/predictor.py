@@ -6,8 +6,12 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from cleanjepa.primitives import VALID_ATTENTION_BACKENDS, shared_prefix_sdpa
-from cleanjepa.systems.prefix_attn_kernel import fused_branch_prefix_attention
+from cleanjepa.primitives import (
+    VALID_ATTENTION_BACKENDS,
+    _dispatch_branch_prefix_attention,
+    _resolve_shared_prefix_backend,
+    _shared_prefix_sdpa_unchecked,
+)
 
 
 def _modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -202,7 +206,7 @@ class ARPredictor(nn.Module):
             branches: `(B, K, T_b, D)` candidate future branch embeddings (`T_b >= 1`).
             prefix_cond: `(B, T_p, D)` action conditioning for `prefix`.
             branch_cond: `(B, K, T_b, D)` action conditioning for `branches`.
-            backend: Attention backend (`"auto"`, `"sdpa"`, or `"triton"`).
+            backend: Attention backend (`"auto"`, `"packed"`, `"sdpa"`, or `"triton"`).
 
         Returns:
             `(B, K, T_b, D)` predicted branch representations.
@@ -242,7 +246,9 @@ class ARPredictor(nn.Module):
         h_p = prefix + self.frame_pos[:, :T_p]  # (B, T_p, D)
         h_b = branches + self.frame_pos[:, T_p : T_p + T_b].unsqueeze(1)  # (B, K, T_b, D)
         num_layers = len(self.layers)
-        use_triton = backend != "sdpa"
+        resolved = _resolve_shared_prefix_backend(
+            backend, prefix_len=T_p, num_branches=K, branch_len=T_b, is_cuda=prefix.is_cuda
+        )
 
         for layer_idx, blk in enumerate(self.layers):
             is_last = layer_idx == num_layers - 1
@@ -267,11 +273,11 @@ class ARPredictor(nn.Module):
             v_b = v_b_raw.reshape(B, K, T_b, blk.heads, blk.dim_head).transpose(2, 3)
 
             if is_last:
-                attn_b = fused_branch_prefix_attention(
-                    q_b, k_p, v_p, k_b, v_b, causal_branches=True, use_triton=use_triton
+                attn_b = _dispatch_branch_prefix_attention(
+                    q_b, k_p, v_p, k_b, v_b, causal_branches=True, backend=resolved
                 )
             else:
-                attn_p, attn_b = shared_prefix_sdpa(
+                attn_p, attn_b = _shared_prefix_sdpa_unchecked(
                     q_p,
                     k_p,
                     v_p,
@@ -280,7 +286,7 @@ class ARPredictor(nn.Module):
                     v_b,
                     causal_prefix=True,
                     causal_branches=True,
-                    backend=backend,
+                    backend=resolved,
                 )
                 if T_p > 0:
                     h_p = h_p + gm_p * blk.to_out(attn_p.transpose(1, 2).reshape(B, T_p, -1))
