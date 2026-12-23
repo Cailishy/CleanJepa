@@ -320,7 +320,12 @@ class HierarchicalLevel(nn.Module):
         key = prefix + "latent_action_queue"
         if key in state_dict and "latent_action_queue" in self._buffers:
             saved = state_dict[key]
-            self._buffers["latent_action_queue"] = saved.new_empty(saved.shape)
+            cur = self._buffers["latent_action_queue"]
+            target_device = cur.device if cur is not None else saved.device
+            target_dtype = cur.dtype if cur is not None else saved.dtype
+            self._buffers["latent_action_queue"] = torch.empty(
+                saved.shape, device=target_device, dtype=target_dtype
+            )
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def _update_action_queue(self, latent_actions: torch.Tensor) -> None:

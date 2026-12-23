@@ -1612,3 +1612,89 @@ def test_world_model_action_dim_recorded_and_legacy_fallback(tmp_path: Path):
     reloaded_v2 = from_pretrained(bundle_dir, device="cpu")
     assert isinstance(reloaded_v2, LeWAM) and reloaded_v2.action_dim == 6
     _assert_state_dicts_equal(lewam, reloaded_v2)
+
+
+def test_export_vjepa2_ac_eval_safetensors_windows_path_and_vjepa2_vitg_heads(tmp_path: Path):
+    from cleanjepa.checkpoint import (
+        VJEPA2AC_CHECKPOINT_FORMAT,
+        export_world_model,
+        load_world_model,
+    )
+    from cleanjepa.hub import load_world_model_for_eval
+    from cleanjepa.models.ac_predictor import VJEPA2ACWorldModel
+
+    # 1. export_world_model preserves V-JEPA 2-AC format & action_dim so load_world_model succeeds.
+    torch.manual_seed(0)
+    enc = VideoViTEncoder(
+        img_size=16, patch_size=8, tubelet_size=2, num_frames=2, embed_dim=16, depth=1, heads=2
+    )
+    pred = ACPredictor(embed_dim=16, action_dim=3, grid_size=(2, 2), pred_dim=16, depth=1, heads=2)
+    vac = VJEPA2ACWorldModel(enc, pred, history_size=2).eval()
+    vac_args = {
+        "img_size": 16, "patch_size": 8, "tubelet_size": 2, "enc_dim": 16, "enc_depth": 1,
+        "enc_heads": 2, "pred_dim": 16, "pred_depth": 1, "pred_heads": 2,
+        "history_size": 2, "frameskip": 1,
+    }
+    vac_src = tmp_path / "vac.pt"
+    torch.save(
+        {
+            "format": VJEPA2AC_CHECKPOINT_FORMAT,
+            "model": vac.state_dict(),
+            "args": vac_args,
+            "action_dim": 3,
+            "action_stats": {"mean": torch.zeros(3), "std": torch.ones(3)},
+        },
+        vac_src,
+    )
+    vac_exp = tmp_path / "vac_export.pt"
+    export_world_model(vac_src, vac_exp)
+    reloaded_vac, _, _ = load_world_model(vac_exp, device="cpu")
+    assert isinstance(reloaded_vac, VJEPA2ACWorldModel)
+    _assert_state_dicts_equal(vac, reloaded_vac)
+
+    # 2. export_world_model_safetensors handles shared storage and loads via load_world_model_for_eval.
+    wm_enc = ViTEncoder(img_size=16, patch_size=8, embed_dim=16, depth=1, heads=2)
+    wm = JEPAWorldModel(
+        wm_enc, action_dim=2, embed_dim=16, history_size=2, predictor_depth=1, predictor_heads=2
+    ).eval()
+    wm_args = {
+        "arch": "jepa", "encoder": "vit", "img_size": 16, "patch_size": 8, "embed_dim": 16,
+        "enc_depth": 1, "enc_heads": 2, "history_size": 2, "rep": "cls", "head": "direct",
+        "pred_depth": 1, "pred_heads": 2, "frameskip": 1,
+    }
+    wm_pt = tmp_path / "wm.pt"
+    save_world_model(wm_pt, wm, wm_args, action_stats={"mean": torch.zeros(2), "std": torch.ones(2)})
+    wm_sf_dir = tmp_path / "wm_sf"
+    export_world_model_safetensors(wm_pt, wm_sf_dir)
+    eval_wm, eval_cfg, eval_stats = load_world_model_for_eval(wm_sf_dir, device="cpu")
+    assert isinstance(eval_wm, JEPAWorldModel)
+    assert eval_cfg["embed_dim"] == 16
+    assert eval_stats is not None and set(eval_stats) == {"mean", "std"}
+
+    # 3. Windows drive-letter paths with forward slashes raise FileNotFoundError instead of Hub errors.
+    with pytest.raises(FileNotFoundError):
+        from_pretrained("C:/nonexistent_cleanjepa_bundle")
+
+    # 4. Official V-JEPA 2 3D RoPE ViT-g (embed_dim=1408, no pos_embed) defaults to 22 heads.
+    d_g = 1408
+    vitg_sd = {
+        "patch_embed.proj.weight": torch.zeros(d_g, 3, 2, 16, 16),
+        "patch_embed.proj.bias": torch.zeros(d_g),
+        "blocks.0.norm1.weight": torch.ones(d_g),
+        "blocks.0.norm1.bias": torch.zeros(d_g),
+        "blocks.0.attn.qkv.weight": torch.zeros(3 * d_g, d_g),
+        "blocks.0.attn.qkv.bias": torch.zeros(3 * d_g),
+        "blocks.0.attn.proj.weight": torch.zeros(d_g, d_g),
+        "blocks.0.attn.proj.bias": torch.zeros(d_g),
+        "blocks.0.norm2.weight": torch.ones(d_g),
+        "blocks.0.norm2.bias": torch.zeros(d_g),
+        "blocks.0.mlp.fc1.weight": torch.zeros(d_g, d_g),
+        "blocks.0.mlp.fc1.bias": torch.zeros(d_g),
+        "blocks.0.mlp.fc2.weight": torch.zeros(d_g, d_g),
+        "blocks.0.mlp.fc2.bias": torch.zeros(d_g),
+        "norm.weight": torch.ones(d_g),
+        "norm.bias": torch.zeros(d_g),
+    }
+    loaded_g = load_official_vjepa_encoder(vitg_sd, num_frames=4, img_size=32)
+    assert isinstance(loaded_g, VideoViTEncoder)
+    assert loaded_g.blocks[0].heads == 22

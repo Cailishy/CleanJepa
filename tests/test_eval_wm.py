@@ -625,8 +625,8 @@ def test_export_world_model_keeps_inference_state_only(tmp_path):
 
     payload = torch.load(dst)
     assert set(payload) == {
-        "format", "model", "args", "action_stats", "data_fingerprint", "provenance", "args_resolved",
-        "pixel_norm", "epoch", "global_step",
+        "format", "model", "args", "action_dim", "action_stats", "data_fingerprint", "provenance",
+        "args_resolved", "pixel_norm", "epoch", "global_step",
     }
     assert payload["provenance"] == {"git_commit": "abc"} and payload["epoch"] == 5
     assert dst.stat().st_size < src.stat().st_size

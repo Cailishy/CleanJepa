@@ -481,8 +481,8 @@ def save_world_model(
 # Everything load_world_model and the result provenance need; optimizer, scheduler, and scaler
 # state exist only to resume training.
 _INFERENCE_KEYS = (
-    "format", "model", "args", "action_stats", "data_fingerprint", "provenance", "args_resolved",
-    "pixel_norm", "epoch", "global_step", "model_config",
+    "format", "model", "args", "action_stats", "action_dim", "data_fingerprint", "provenance",
+    "args_resolved", "pixel_norm", "epoch", "global_step", "model_config",
 )  # fmt: skip
 
 
@@ -511,7 +511,7 @@ def _inference_payload(src: str | Path) -> dict:
     payload = torch.load(src, map_location="cpu")
     check_format(payload)
     out = {k: payload[k] for k in _INFERENCE_KEYS if k in payload}
-    out["format"] = CHECKPOINT_FORMAT
+    out["format"] = payload.get("format", CHECKPOINT_FORMAT)
     out["model"] = strip_compile_prefix(payload["model"])
     # Older checkpoints stored the unresolved synthetic image sizes; record the resolved ones.
     out["args"], out["args_resolved"] = resolve_config(payload), True
@@ -534,13 +534,22 @@ def export_world_model_safetensors(src: str | Path, dst: str | Path) -> None:
     from safetensors.torch import save_file
 
     out = _inference_payload(src)
-    state = {key: value.detach().contiguous() for key, value in out["model"].items()}
+    state: dict[str, torch.Tensor] = {}
+    seen_storage: set[int] = set()
+    for key, value in out["model"].items():
+        tensor = value.detach().contiguous()
+        ptr = tensor.untyped_storage().data_ptr()
+        if ptr in seen_storage:
+            tensor = tensor.clone()
+        else:
+            seen_storage.add(ptr)
+        state[key] = tensor
     directory = Path(dst)
     directory.mkdir(parents=True, exist_ok=True)
     weights = directory / "model.safetensors"
     temp = weights.with_name(weights.name + ".tmp")
     try:
-        save_file(state, temp, metadata={"format": CHECKPOINT_FORMAT})
+        save_file(state, temp, metadata={"format": str(out["format"])})
         os.replace(temp, weights)
     except BaseException:
         temp.unlink(missing_ok=True)
@@ -557,9 +566,14 @@ def export_world_model_safetensors(src: str | Path, dst: str | Path) -> None:
 
     config = {key: plain(value) for key, value in out.items() if key != "model"}
     config["tensors"] = {key: list(value.shape) for key, value in state.items()}
-    (directory / "config.json").write_text(
-        json.dumps(config, indent=1, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    cfg_path = directory / "config.json"
+    cfg_tmp = cfg_path.with_name(cfg_path.name + ".tmp")
+    try:
+        cfg_tmp.write_text(json.dumps(config, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(cfg_tmp, cfg_path)
+    except BaseException:
+        cfg_tmp.unlink(missing_ok=True)
+        raise
 
 
 def _atomic_save(payload: dict, path: Path) -> None:

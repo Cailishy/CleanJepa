@@ -293,6 +293,19 @@ def test_hjepa_checkpoint_v1_and_v2_round_trip_with_dynamic_queue(tmp_path):
     assert reloaded.upper_levels[0].latent_action_queue.shape == (3, 4)
     assert all(torch.equal(v, reloaded.state_dict()[k]) for k, v in model.state_dict().items())
 
+    # Loading a CPU FP32 state_dict into a target model preserves its buffer dtype and device.
+    fp64_model = _tiny_hjepa(num_levels=2, strides=(2,), windows=(1,), queue_size=16).to(torch.float64)
+    fp64_model.load_state_dict(model.state_dict())
+    assert fp64_model.upper_levels[0].latent_action_queue.shape == (3, 4)
+    assert fp64_model.upper_levels[0].latent_action_queue.dtype == torch.float64
+    meta_lvl = _tiny_hjepa(num_levels=2, strides=(2,), windows=(1,), queue_size=16).upper_levels[0].to("meta")
+    meta_lvl._load_from_state_dict(
+        {"latent_action_queue": model.upper_levels[0].latent_action_queue.clone()},
+        "", {}, False, [], [], [],
+    )
+    assert meta_lvl.latent_action_queue.shape == (3, 4)
+    assert meta_lvl.latent_action_queue.device.type == "meta"
+
 
 def test_hierarchical_planner_and_cost_ladder_and_action_cost():
     model = _tiny_hjepa(num_levels=3, strides=(2, 2), windows=(1, 1), history_size=2, queue_size=16)

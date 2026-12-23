@@ -702,7 +702,13 @@ def load_official_vjepa_encoder(
         )
     depth, mlp_ratio = _infer_transformer_depth_and_mlp(converted, embed_dim, "V-JEPA")
 
-    resolved_heads = heads if heads is not None else _STANDARD_VIT_HEADS.get(embed_dim)
+    if heads is not None:
+        resolved_heads: int | None = heads
+    elif resolved_pos_embed_type == "rope" and embed_dim == 1408:
+        # V-JEPA 2 ViT-g uses 22 heads (head_dim=64), whereas I-JEPA ViT-g uses 16.
+        resolved_heads = 22
+    else:
+        resolved_heads = _STANDARD_VIT_HEADS.get(embed_dim)
     if resolved_heads is None:
         raise ValueError(
             f"Cannot infer attention head count for embed_dim={embed_dim}; pass heads= explicitly."

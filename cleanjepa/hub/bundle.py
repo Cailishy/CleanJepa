@@ -503,7 +503,8 @@ def _resolve_source(source: str | Path, *, revision: str | None = None) -> Path:
     if path.exists():
         return path
     text = str(source)
-    if text.startswith(("/", "./", "../", "~")) or "\\" in text or "/" not in text:
+    has_drive = len(text) >= 2 and text[1] == ":" and text[0].isalpha()
+    if text.startswith(("/", "./", "../", "~")) or has_drive or "\\" in text or "/" not in text:
         if "/" not in text and not text.startswith((".", "~")) and "\\" not in text:
             raise FileNotFoundError(
                 f"Local checkpoint path does not exist and {source!r} is not a built-in "
@@ -591,7 +592,7 @@ def load_world_model_for_eval(
     kind = bundle.get("kind")
     if kind not in (None, "world_model"):
         raise ValueError(f"{source!r} is a {kind!r} bundle, not a world model.")
-    cfg = bundle.get("config")
+    cfg = bundle.get("config") or bundle.get("args")
     if not isinstance(cfg, Mapping):
         raise ValueError(f"{source!r} has no resolved config.")
     stats = bundle.get("action_stats")
