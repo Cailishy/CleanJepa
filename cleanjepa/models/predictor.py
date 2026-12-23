@@ -198,15 +198,16 @@ class ARPredictor(nn.Module):
         MLP for `prefix` ONCE per layer (skipping dead final-layer prefix self-attention, `to_out`,
         and `mlp`), matching `K` independent passes of
         `forward(cat([prefix, branches[:, k]], dim=1), cat([prefix_cond, branch_cond[:, k]], dim=1))[:, T_p:]`.
-        Exact numerical parity holds when `eval()` is active or `dropout=0.0` (attention dropout is
-        not applied inside `shared_prefix_sdpa`).
+        When any layer has active training dropout (`block.training and block.dropout > 0`) and
+        `K > 0`, falls back to `K` independent `forward` calls for exact parity under matched RNG.
 
         Args:
             prefix: `(B, T_p, D)` shared history embeddings (`T_p >= 0`).
             branches: `(B, K, T_b, D)` candidate future branch embeddings (`T_b >= 1`).
             prefix_cond: `(B, T_p, D)` action conditioning for `prefix`.
             branch_cond: `(B, K, T_b, D)` action conditioning for `branches`.
-            backend: Attention backend (`"auto"`, `"packed"`, `"sdpa"`, or `"triton"`).
+            backend: Attention backend (`"auto"`, `"packed"`, `"sdpa"`, or `"triton"`), used only
+                on the optimized deterministic path (no active training dropout).
 
         Returns:
             `(B, K, T_b, D)` predicted branch representations.
@@ -242,6 +243,16 @@ class ARPredictor(nn.Module):
             raise ValueError(
                 f"T_p + T_b ({T_p + T_b}) exceeds ARPredictor num_frames ({self.frame_pos.size(1)})."
             )
+
+        if K > 0 and any(block.training and block.dropout > 0 for block in self.layers):
+            outs = [
+                self(
+                    torch.cat([prefix, branches[:, k]], dim=1),
+                    torch.cat([prefix_cond, branch_cond[:, k]], dim=1),
+                )[:, T_p:]
+                for k in range(K)
+            ]
+            return torch.stack(outs, dim=1)
 
         h_p = prefix + self.frame_pos[:, :T_p]  # (B, T_p, D)
         h_b = branches + self.frame_pos[:, T_p : T_p + T_b].unsqueeze(1)  # (B, K, T_b, D)
