@@ -457,6 +457,34 @@ def test_mpc_warm_start_with_bf16_cem():
 
 
 
+def test_chunked_rollouts_score_before_reusing_the_output_buffer():
+    model = _ActionModel()
+    # Two tasks, three plans each. The first chunk crosses the task boundary.
+    init = torch.zeros(2, 2, 1)
+    past = torch.zeros(2, 1, 1)
+    candidates = torch.arange(6.0).reshape(2, 3, 1, 1)
+    goals = torch.tensor([1.0, 5.0]).reshape(2, 1, 1)
+    buffer = torch.empty(4, 2, 1, dtype=torch.bfloat16)
+    scored = []
+    goal_cost = model.goal_cost
+
+    def rollout(history, actions):
+        out = buffer[: history.size(0)]
+        return out.copy_(model.rollout(history, actions))
+
+    def score(pred, goal):
+        assert pred.dtype == torch.float32
+        scored.append(pred.size(0) * pred.size(1))
+        return goal_cost(pred, goal)
+
+    model.goal_cost = score
+    costs = rollout_costs(
+        model, init, past, candidates, goals, max_batch=4, amp="bf16", rollout_fn=rollout
+    )
+    assert scored == [4, 2]
+    assert torch.equal(costs, torch.tensor([[1.0, 0.0, 1.0], [4.0, 1.0, 0.0]]))
+
+
 @pytest.mark.parametrize("representation", ["cls", "patches"])
 def test_chunked_rollouts_give_the_same_plan(representation):
     # Candidates are independent in eval mode, so evaluating them in chunks (here 7 rows, which does

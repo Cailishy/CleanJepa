@@ -108,9 +108,8 @@ def rollout_costs(
     """Roll out every candidate plan and score it against the goal.
 
     Candidates are independent in eval mode, so rolling them out `max_batch` rows at a time gives
-    the same costs while bounding peak memory. Each chunk gathers its own copy of the history, and
-    keeps only the final state that `JEPAWorldModel.goal_cost` scores: with patch tokens, the
-    history or trajectories repeated for all B * S candidates at once can exceed GPU memory.
+    the same costs while bounding peak memory. Score each chunk before the next rollout so only
+    scalar costs, rather than all B * S final patch embeddings, accumulate across chunks.
 
     Args:
         model: World model in eval mode.
@@ -128,16 +127,18 @@ def rollout_costs(
     B, S, K, A = candidates.shape
     flat = candidates.reshape(B * S, K, A)
     step = B * S if max_batch is None else max(1, max_batch)
-    finals = []
+    costs = []
     rollout = model.rollout if rollout_fn is None else rollout_fn
     for i in range(0, B * S, step):
         item = torch.arange(i, min(i + step, B * S), device=candidates.device) // S  # batch item of each row
         act_seq = torch.cat([past_actions[item], flat[i : i + step]], dim=1)  # (rows, H - 1 + K, A)
         with _autocast(amp, candidates.device):
-            # CUDA-graph outputs are reused buffers across calls; keep this chunk's final state alive
-            # while the next chunk (and the next planner iteration) runs.
-            finals.append(rollout(init_emb[item], act_seq)[:, -1:].clone())
-    # Costs rank the candidates, so they run in FP32 even when the rollout was autocast.
-    with disable_autocast(candidates.device):
-        final = torch.cat(finals).float()
-        return model.goal_cost(final.reshape(B, S, *final.shape[1:]), goal_emb)  # (B, S, 1, ...) -> (B, S)
+            final = rollout(init_emb[item], act_seq)[:, -1:]
+        with disable_autocast(candidates.device):
+            if step >= B * S:
+                # Broadcast each goal over its S candidates without materializing S copies.
+                return model.goal_cost(final.float().reshape(B, S, *final.shape[1:]), goal_emb)
+            # A chunk may straddle tasks. Treat each row as one candidate for its own goal.
+            costs.append(model.goal_cost(final.float().unsqueeze(1), goal_emb[item]))
+        del final  # Release the trajectory view before the next (possibly captured) rollout.
+    return torch.cat(costs).reshape(B, S)
