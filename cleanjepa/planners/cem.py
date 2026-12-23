@@ -5,7 +5,13 @@ from __future__ import annotations
 import torch
 
 from cleanjepa.models.jepa import JEPAWorldModel
-from cleanjepa.planners._common import check_amp, compile_rollout_fn, prepare_context, rollout_costs
+from cleanjepa.planners._common import (
+    check_amp,
+    check_shared_history,
+    compile_rollout_fn,
+    prepare_context,
+    rollout_costs,
+)
 from cleanjepa.utils import eval_mode
 
 
@@ -27,6 +33,7 @@ class CEMSolver:
         compile_rollout: Compile the batched rollout with `torch.compile(mode="reduce-overhead")`
             on CUDA, which captures CUDA graphs for fixed shapes. CPU and unsupported devices stay
             eager.
+        shared_history: Reuse shared history via `JEPAWorldModel.predict_branches` (eval CLS only).
     """
 
     supports_warm_start = True
@@ -44,6 +51,7 @@ class CEMSolver:
         max_batch: int | None = None,
         amp: str = "none",
         compile_rollout: bool = False,
+        shared_history: bool = False,
     ):
         if not 1 <= topk <= num_samples:
             raise ValueError(f"topk={topk} must be in [1, num_samples={num_samples}]")
@@ -58,6 +66,7 @@ class CEMSolver:
         self.max_batch = max_batch
         self.amp = check_amp(amp)
         self.compile_rollout = bool(compile_rollout)
+        self.shared_history = check_shared_history(shared_history, model, self.compile_rollout)
         self._compiled_rollout = None
 
     @torch.no_grad()
@@ -100,7 +109,8 @@ class CEMSolver:
                     candidates = candidates.clamp(-self.action_clip, self.action_clip)
                 costs = rollout_costs(
                     self.model, init_emb, past, candidates, goal_emb, self.max_batch, amp=self.amp,
-                    rollout_fn=self._rollout_for(device),
+                    rollout_fn=None if self.shared_history else self._rollout_for(device),
+                    shared_history=self.shared_history,
                 )  # (B, S)
 
                 elite_idx = costs.topk(self.topk, dim=1, largest=False).indices  # (B, topk)

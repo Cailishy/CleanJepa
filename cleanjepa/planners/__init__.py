@@ -48,6 +48,7 @@ def build_planner(
     upper_horizon: int | None = None,
     cost_level: int | None = None,
     action_cost_weight: float = 0.0,
+    shared_history: bool = False,
 ) -> CEMSolver | MPPISolver | GradientPlanner | DirectPlanner | PlayWMPlanner | HierarchicalPlanner:
     """Build a planner by name (`cem` | `mppi` | `grad` | `direct` | `playwm` | `hjepa`) with the evaluation recipes' settings.
 
@@ -72,15 +73,18 @@ def build_planner(
         upper_horizon: `hjepa` only: planning horizon for levels 2..N (default: `horizon`).
         cost_level: `hjepa` only: Level-1 cost-ladder projection target level.
         action_cost_weight: `hjepa` only: cross-level macro-action MSE weight.
+        shared_history: `cem` and `mppi` only: share history via `JEPAWorldModel.predict_branches`.
     """
     if compile_rollout and name not in ("cem", "mppi", "playwm", "hjepa"):
         raise ValueError("compile_rollout applies to the cem, mppi, playwm, and hjepa planners only")
+    if shared_history and name not in ("cem", "mppi"):
+        raise ValueError("shared_history applies to the cem and mppi planners only")
     if name == "cem":
         return CEMSolver(model, horizon=horizon, num_samples=num_samples, topk=max(1, num_samples // 10), n_steps=n_steps,
-                         max_batch=max_batch, amp=amp, compile_rollout=compile_rollout)  # fmt: skip
+                         max_batch=max_batch, amp=amp, compile_rollout=compile_rollout, shared_history=shared_history)  # fmt: skip
     if name == "mppi":
         return MPPISolver(model, horizon=horizon, num_samples=num_samples, n_steps=n_steps, max_batch=max_batch,
-                          noise_std=noise_std, amp=amp, compile_rollout=compile_rollout)  # fmt: skip
+                          noise_std=noise_std, amp=amp, compile_rollout=compile_rollout, shared_history=shared_history)  # fmt: skip
     if name == "grad":
         return GradientPlanner(model, horizon=horizon, n_steps=n_steps, amp=amp)
     if name == "direct":

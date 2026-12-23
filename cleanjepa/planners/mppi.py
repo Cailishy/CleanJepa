@@ -5,7 +5,13 @@ from __future__ import annotations
 import torch
 
 from cleanjepa.models.jepa import JEPAWorldModel
-from cleanjepa.planners._common import check_amp, compile_rollout_fn, prepare_context, rollout_costs
+from cleanjepa.planners._common import (
+    check_amp,
+    check_shared_history,
+    compile_rollout_fn,
+    prepare_context,
+    rollout_costs,
+)
 from cleanjepa.utils import eval_mode
 
 
@@ -28,6 +34,7 @@ class MPPISolver:
         compile_rollout: Compile the batched rollout with `torch.compile(mode="reduce-overhead")`
             on CUDA, which captures CUDA graphs for fixed shapes. CPU and unsupported devices stay
             eager.
+        shared_history: Reuse shared history via `JEPAWorldModel.predict_branches` (eval CLS only).
     """
 
     def __init__(
@@ -43,6 +50,7 @@ class MPPISolver:
         max_batch: int | None = None,
         amp: str = "none",
         compile_rollout: bool = False,
+        shared_history: bool = False,
     ):
         self.model = model
         self.horizon = horizon
@@ -55,6 +63,7 @@ class MPPISolver:
         self.control_cost = control_cost
         self.amp = check_amp(amp)
         self.compile_rollout = bool(compile_rollout)
+        self.shared_history = check_shared_history(shared_history, model, self.compile_rollout)
         self._compiled_rollout = None
 
     @torch.no_grad()
@@ -86,7 +95,8 @@ class MPPISolver:
 
                 costs = rollout_costs(
                     self.model, init_emb, past, candidates, goal_emb, self.max_batch, amp=self.amp,
-                    rollout_fn=self._rollout_for(device),
+                    rollout_fn=None if self.shared_history else self._rollout_for(device),
+                    shared_history=self.shared_history,
                 )  # (B, S)
                 if self.control_cost:
                     # Penalizes samples whose noise pushes along the current mean, as in IT-MPPI.

@@ -10,6 +10,7 @@ import torch
 
 from cleanjepa.accel import disable_autocast
 from cleanjepa.models.jepa import JEPAWorldModel
+from cleanjepa.models.predictor import ARPredictor
 
 AMP_DTYPES = {"bf16": torch.bfloat16}
 
@@ -19,6 +20,23 @@ def check_amp(amp: str) -> str:
     if amp not in ("none", *AMP_DTYPES):
         raise ValueError(f"amp must be 'none' or one of {tuple(AMP_DTYPES)}, got {amp!r}")
     return amp
+
+
+def check_shared_history(
+    enabled: bool, model: Any, custom_rollout: bool = False, *, require_eval: bool = False
+) -> bool:
+    """Validate and return `shared_history` for a planner or `rollout_costs`."""
+    if not enabled:
+        return False
+    if custom_rollout:
+        raise ValueError("shared_history=True conflicts with compile_rollout or rollout_fn")
+    if (type(model) is not JEPAWorldModel or model.representation != "cls"
+            or type(model.predictor) is not ARPredictor
+            or "rollout" in model.__dict__ or "predict" in model.__dict__):
+        raise ValueError("shared_history=True needs a standard representation='cls' JEPAWorldModel")
+    if require_eval and any(m.training for m in model.modules()):
+        raise ValueError("shared_history=True requires model in eval mode")
+    return True
 
 
 def _autocast(amp: str, device: torch.device) -> AbstractContextManager:
@@ -104,6 +122,7 @@ def rollout_costs(
     max_batch: int | None = None,
     amp: str = "none",
     rollout_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    shared_history: bool = False,
 ) -> torch.Tensor:
     """Roll out every candidate plan and score it against the goal.
 
@@ -120,11 +139,25 @@ def rollout_costs(
         max_batch: Candidate rollouts per chunk (None: all B * S at once).
         amp: Autocast dtype for the rollout (`none` or `bf16`). Costs stay FP32.
         rollout_fn: Optional callable replacing `model.rollout`, for compiled or captured rollouts.
+        shared_history: Reuse shared history via `JEPAWorldModel.predict_branches` (eval CLS only).
 
     Returns:
         (B, S) goal costs.
     """
     B, S, K, A = candidates.shape
+    if check_shared_history(shared_history, model, rollout_fn is not None, require_eval=True):
+        s_step = S if max_batch is None else max(1, max_batch) // B
+        if s_step >= 1:
+            chunks = []
+            for s0 in range(0, S, s_step):
+                with _autocast(amp, candidates.device):
+                    final = model.predict_branches(
+                        init_emb, candidates[:, s0 : s0 + s_step], past_actions=past_actions
+                    )[:, :, -1:]
+                with disable_autocast(candidates.device):
+                    chunks.append(model.goal_cost(final.float(), goal_emb))
+                del final
+            return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=1)
     flat = candidates.reshape(B * S, K, A)
     step = B * S if max_batch is None else max(1, max_batch)
     costs = []

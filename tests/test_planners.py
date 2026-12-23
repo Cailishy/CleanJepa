@@ -797,3 +797,92 @@ def test_compiled_rollout_matches_eager_on_cuda():
     hj_compiled = hj_compiled_planner.plan(init_px[:, :1], goal_px, action_dim=2)
     torch.testing.assert_close(hj_compiled, hj_eager, rtol=1e-4, atol=1e-4)
     assert hj_compiled_planner._compiled_rollouts
+
+
+def _active_cls_wm(history_size: int = 8) -> JEPAWorldModel:
+    cfg = {**TINY_MODEL, "predictor_depth": 2}
+    model = JEPAWorldModel(_tiny_encoder(), 2, 32, history_size, "cls", **cfg).eval()
+    for blk in model.predictor.layers:
+        torch.nn.init.normal_(blk.ada[-1].weight, std=0.2)
+        torch.nn.init.normal_(blk.ada[-1].bias, std=0.2)
+    return model
+
+
+def test_shared_history_rollout_costs_chunking_and_isolation():
+    torch.manual_seed(0)
+    model = _active_cls_wm(history_size=8)
+    init_px, goal_px = torch.randn(2, 8, 3, 28, 28), torch.randn(2, 1, 3, 28, 28)
+    past, cands = torch.randn(2, 7, 2), torch.randn(2, 16, 3, 2)
+    init_emb, past_a, goal_emb = prepare_context(model, init_px, goal_px, 2, past, 1)
+    counts = [0]
+    def count_qkv(_m, inp, _o):
+        counts[0] += inp[0].numel() // 32
+    hook = model.predictor.layers[0].to_qkv.register_forward_hook(count_qkv)
+    eager = rollout_costs(model, init_emb, past_a, cands, goal_emb)
+    flat_tok, counts[0] = counts[0], 0
+    shared = rollout_costs(model, init_emb, past_a, cands, goal_emb, shared_history=True)
+    hook.remove()
+    assert flat_tok == 768 and counts[0] == 228 and shared.dtype == torch.float32
+    torch.testing.assert_close(shared, eager, rtol=1e-4, atol=5e-5)
+    assert torch.equal(shared.argmin(dim=1), eager.argmin(dim=1))
+    orig_cost, seen = model.goal_cost, []
+    def score(pred, goal):
+        seen.append((pred.dtype, torch.is_autocast_cpu_enabled(), pred.size(0) * pred.size(1)))
+        return orig_cost(pred, goal)
+    model.goal_cost = score
+    for cap, amp in ((7, "none"), (1, "none"), (7, "bf16")):
+        seen.clear()
+        got = rollout_costs(model, init_emb, past_a, cands, goal_emb, cap, amp, shared_history=True)
+        assert seen and got.dtype == torch.float32
+        assert all(d == torch.float32 and not ac and n <= cap for d, ac, n in seen)
+        if amp == "none":
+            torch.testing.assert_close(got, eager, rtol=1e-4, atol=5e-5)
+    model.goal_cost = orig_cost
+    pert_cands = cands.clone()
+    pert_cands[:, 3] += 5.0
+    pert = rollout_costs(model, init_emb, past_a, pert_cands, goal_emb, shared_history=True)
+    keep = [i for i in range(16) if i != 3]
+    torch.testing.assert_close(pert[:, keep], shared[:, keep], rtol=1e-5, atol=1e-5)
+    assert (pert[:, 3] - shared[:, 3]).abs().min() > 1e-4
+    with pytest.raises(ValueError, match="rollout_fn"):
+        rollout_costs(model, init_emb, past_a, cands, goal_emb, None, "none", model.rollout, True)
+    with pytest.raises(ValueError, match="eval"):
+        rollout_costs(model.train(), init_emb, past_a, cands, goal_emb, shared_history=True)
+
+
+def test_shared_history_planners_and_validation():
+    torch.manual_seed(0)
+    model = _active_cls_wm(history_size=4)
+    init_px, goal_px = torch.randn(2, 4, 3, 28, 28), torch.randn(2, 1, 3, 28, 28)
+    past = torch.randn(2, 3, 2)
+    for make in (
+        lambda sh: build_planner("cem", model, 3, 16, 2, max_batch=7, shared_history=sh),
+        lambda sh: build_planner("mppi", model, 3, 16, 2, max_batch=7, shared_history=sh),
+        lambda sh: CEMSolver(model, 3, 16, 2, 2, shared_history=sh),
+        lambda sh: MPPISolver(model, 3, 16, 2, shared_history=sh),
+    ):
+        p0, p1 = make(False), make(True)
+        assert not p0.shared_history and p1.shared_history
+        torch.manual_seed(0)
+        a0 = p0.plan(init_px, goal_px, action_dim=2, past_actions=past)
+        torch.manual_seed(0)
+        a1 = p1.plan(init_px, goal_px, action_dim=2, past_actions=past)
+        torch.testing.assert_close(a1, a0, rtol=1e-4, atol=1e-4)
+    patch_wm = JEPAWorldModel(_tiny_encoder(), 2, 32, representation="patches", **TINY_MODEL).eval()
+    for bad in (
+        lambda: CEMSolver(model, compile_rollout=True, shared_history=True),
+        lambda: MPPISolver(model, compile_rollout=True, shared_history=True),
+        lambda: build_planner("cem", model, 2, 8, 1, compile_rollout=True, shared_history=True),
+        lambda: build_planner("mppi", model, 2, 8, 1, compile_rollout=True, shared_history=True),
+        lambda: CEMSolver(_AdditiveModel(), shared_history=True),
+        lambda: MPPISolver(patch_wm, shared_history=True),
+        *[lambda n=n: build_planner(n, model, 2, 8, 1, shared_history=True)
+          for n in ("grad", "direct", "playwm", "hjepa")],
+    ):
+        with pytest.raises(ValueError, match="shared_history"):
+            bad()
+    cem_tr = CEMSolver(model.train(), 2, 4, 1, 1, max_batch=1, shared_history=True)
+    assert cem_tr.plan(init_px, goal_px, 2, past).shape == (2, 2, 2) and model.training
+    model.rollout = model.rollout
+    with pytest.raises(ValueError, match="shared_history"):
+        CEMSolver(model, shared_history=True)
