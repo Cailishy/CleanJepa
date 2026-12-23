@@ -145,7 +145,10 @@ def visibility_attention_mask(
     The packed sequence layout is `[context (Mc), target_0 (Mt_0), ..., target_{K-1} (Mt_{K-1})]`
     with `L = Mc + sum(Mt_k)`:
     - `"full"`: every token attends to every token.
-    - `"causal"`: lower-triangular mask (`query_pos >= key_pos`).
+    - `"causal"`: causal attention over the shared context prefix (`q >= k`) and causally within
+      each target branch (`branch_b` sees the context prefix and its own past steps `<= t`, never
+      future steps or sibling branches). Reduces to standard lower-triangular `torch.tril` for a
+      single target sequence (`K = 1`).
     - `"isolated"`: context tokens attend only to context tokens (preventing cross-target leaks
       through shared context in deeper layers), while each target block `k` attends to context
       and to itself, never to sibling target blocks `j != k`.
@@ -174,10 +177,25 @@ def visibility_attention_mask(
 
     if visibility == "full":
         return torch.ones((total, total), dtype=torch.bool, device=device)
-    if visibility == "causal":
-        return torch.tril(torch.ones((total, total), dtype=torch.bool, device=device))
 
     mask = torch.zeros((total, total), dtype=torch.bool, device=device)
+    if visibility == "causal":
+        if context_len > 0:
+            mask[:context_len, :context_len] = torch.tril(
+                torch.ones((context_len, context_len), dtype=torch.bool, device=device)
+            )
+        offset = context_len
+        for branch_len in lens:
+            end = offset + branch_len
+            if context_len > 0:
+                mask[offset:end, :context_len] = True
+            if branch_len > 0:
+                mask[offset:end, offset:end] = torch.tril(
+                    torch.ones((branch_len, branch_len), dtype=torch.bool, device=device)
+                )
+            offset = end
+        return mask
+
     if context_len > 0:
         mask[:context_len, :context_len] = True
     offset = context_len

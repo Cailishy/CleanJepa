@@ -71,6 +71,19 @@ def test_visibility_attention_mask_known_answer_matrices() -> None:
     causal = visibility_attention_mask(0, 4, visibility="causal")
     assert torch.equal(causal, torch.tril(torch.ones(4, 4, dtype=torch.bool)))
 
+    # Shared causal prefix of 2 + two causal branches of lengths 2 and 1 -> L = 5.
+    branched_causal = visibility_attention_mask(2, [2, 1], visibility="causal")
+    expected_bc = torch.tensor(
+        [
+            [True, False, False, False, False],  # prefix 0
+            [True, True, False, False, False],   # prefix 1
+            [True, True, True, False, False],    # branch 0 step 0 -> prefix + own step 0
+            [True, True, True, True, False],     # branch 0 step 1 -> prefix + own steps 0..1
+            [True, True, False, False, True],    # branch 1 step 0 -> prefix + own step 0 (isolated from branch 0)
+        ]
+    )
+    assert torch.equal(branched_causal, expected_bc)
+
     full = visibility_attention_mask(1, [2, 1], visibility="full")
     assert torch.equal(full, torch.ones(4, 4, dtype=torch.bool))
 

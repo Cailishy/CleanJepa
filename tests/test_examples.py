@@ -270,3 +270,29 @@ def test_v2_understand_diagnostics_and_cost_sweep() -> None:
     mflops = [row["pred_forward_mflops"] for row in sweep]
     assert mflops[0] < mflops[1] < mflops[2]
     assert all(row["limiting_stage"] in {"encode", "predict", "loss", "backward", "step"} for row in sweep)
+
+
+def test_v2_execute_shared_prefix_equivalence_across_two_workloads() -> None:
+    """CleanJepa 2.0 Milestone 3 shared-prefix path matches reference outputs and gradients on both workloads."""
+    path = Path(__file__).resolve().parent.parent / "examples" / "v2_express" / "execute.py"
+    spec = importlib.util.spec_from_file_location("v2_execute", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    for vis in ("isolated", "causal"):
+        row = mod.verify_and_benchmark_workload(
+            torch.device("cpu"),
+            visibility=vis,
+            batch_size=2,
+            prefix_len=6,
+            num_branches=3,
+            branch_len=3,
+            dim=16,
+            depth=2,
+            repeats=2,
+        )
+        assert row["equiv_passed"] is True
+        assert row["isolation_passed"] is True
+        assert row["max_grad_delta"] < 1e-5
+        assert row["analytical_flops_ratio"] > 1.0
