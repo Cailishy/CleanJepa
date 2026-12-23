@@ -272,6 +272,168 @@ class JEPAWorldModel(nn.Module):
             return self.pred_head(h)
         return emb + self.pred_head(h)
 
+    def predict_branches(
+        self,
+        history_emb: torch.Tensor,
+        branch_actions: torch.Tensor,
+        *,
+        past_actions: torch.Tensor | None = None,
+        branch_emb: torch.Tensor | None = None,
+        backend: str = "auto",
+    ) -> torch.Tensor:
+        """Predict `K` candidate action futures sharing one encoded history prefix.
+
+        Supports `representation="cls"` (backed by `ARPredictor.predict_branches`) in two modes:
+        - **Autoregressive branching** (`branch_emb=None`):
+          - `branch_actions` of shape `(B, K, A)` predicts one next state per branch -> `(B, K, D)`.
+          - `branch_actions` of shape `(B, K, T_b, A)` rolls out `T_b` steps per branch ->
+            `(B, K, T_b, D)`, sharing the prefix frames in `history_emb` via `shared_prefix_sdpa`.
+          - `past_actions`, when provided, has shape `(B, H - 1, A)` for `H = history_emb.size(1)`
+            (defaults to zeros when omitted).
+        - **Teacher-forced multi-branch** (`branch_emb` of shape `(B, K, T_b, D)`):
+          - `branch_actions` has shape `(B, K, T_b, A)` and `past_actions` (if provided) has shape
+            `(B, T_p, A)` matching `history_emb` `(B, T_p, D)` -> returns `(B, K, T_b, D)`.
+
+        Args:
+            history_emb: `(B, H, D)` shared encoded history embeddings.
+            branch_actions: `(B, K, A)` or `(B, K, T_b, A)` raw action vectors per branch.
+            past_actions: Optional raw actions aligned with the shared history prefix.
+            branch_emb: Optional `(B, K, T_b, D)` branch state embeddings for teacher-forced
+                multi-branch prediction.
+            backend: Attention backend (`"auto"`, `"sdpa"`, or `"triton"`).
+
+        Returns:
+            Predicted latent states of shape `(B, K, D)` (for 3D `branch_actions`) or
+            `(B, K, T_b, D)` (for 4D `branch_actions`).
+        """
+        if not isinstance(self.predictor, ARPredictor):
+            raise ValueError(
+                "JEPAWorldModel.predict_branches requires representation='cls' (ARPredictor), "
+                f"got representation={self.representation!r}."
+            )
+        if history_emb.ndim != 3:
+            raise ValueError(
+                f"history_emb must be 3D (B, H, D), got shape {tuple(history_emb.shape)}."
+            )
+        B, H, D = history_emb.shape
+        if D != self.embed_dim:
+            raise ValueError(
+                f"history_emb dim ({D}) must match model embed_dim ({self.embed_dim})."
+            )
+
+        def _apply_head(h_b: torch.Tensor, base_b: torch.Tensor) -> torch.Tensor:
+            if self.head_mode == "direct":
+                return self.pred_head(h_b)
+            return base_b + self.pred_head(h_b)
+
+        if branch_emb is not None:
+            if branch_emb.ndim != 4 or branch_actions.ndim != 4:
+                raise ValueError(
+                    "Teacher-forced predict_branches expects 4D branch_emb (B, K, T_b, D) and "
+                    f"4D branch_actions (B, K, T_b, A), got {tuple(branch_emb.shape)} and "
+                    f"{tuple(branch_actions.shape)}."
+                )
+            if branch_emb.shape[:3] != branch_actions.shape[:3] or branch_emb.size(0) != B:
+                raise ValueError(
+                    f"branch_emb {tuple(branch_emb.shape)} and branch_actions "
+                    f"{tuple(branch_actions.shape)} must match on (B={B}, K, T_b)."
+                )
+            if past_actions is None:
+                past_act = history_emb.new_zeros((B, H, self.action_dim))
+            else:
+                if past_actions.shape != (B, H, self.action_dim):
+                    raise ValueError(
+                        f"past_actions must have shape ({B}, {H}, {self.action_dim}), "
+                        f"got {tuple(past_actions.shape)}."
+                    )
+                past_act = past_actions
+            prefix_in = self.pred_input(history_emb) if self.pred_input is not None else history_emb
+            branch_in = self.pred_input(branch_emb) if self.pred_input is not None else branch_emb
+            h_b = self.predictor.predict_branches(
+                prefix_in,
+                branch_in,
+                self.encode_actions(past_act),
+                self.encode_actions(branch_actions),
+                backend=backend,
+            )
+            return _apply_head(h_b, branch_emb)
+
+        if H < 1:
+            raise ValueError("history_emb must contain at least 1 state (H >= 1).")
+        squeeze_time = branch_actions.ndim == 3
+        if squeeze_time:
+            b_actions = branch_actions.unsqueeze(2)  # (B, K, 1, A)
+        elif branch_actions.ndim == 4:
+            b_actions = branch_actions
+        else:
+            raise ValueError(
+                "branch_actions must be 3D (B, K, A) or 4D (B, K, T_b, A), "
+                f"got shape {tuple(branch_actions.shape)}."
+            )
+        if b_actions.size(0) != B or b_actions.size(-1) != self.action_dim:
+            raise ValueError(
+                f"branch_actions must have batch {B} and action_dim {self.action_dim}, "
+                f"got shape {tuple(branch_actions.shape)}."
+            )
+        K, T_b = b_actions.size(1), b_actions.size(2)
+        if T_b < 1:
+            raise ValueError(f"branch_actions horizon T_b must be >= 1, got {T_b}.")
+
+        expected_past = H - 1
+        if past_actions is None:
+            past_act = history_emb.new_zeros((B, expected_past, self.action_dim))
+        else:
+            if past_actions.shape != (B, expected_past, self.action_dim):
+                raise ValueError(
+                    f"past_actions must have shape ({B}, {expected_past}, {self.action_dim}), "
+                    f"got {tuple(past_actions.shape)}."
+                )
+            past_act = past_actions
+
+        past_act_emb = self.encode_actions(past_act)  # (B, H - 1, D)
+        branch_act_emb = self.encode_actions(b_actions)  # (B, K, T_b, D)
+        window = self.history_size
+        rolled: list[torch.Tensor] = []
+
+        for step_idx in range(T_b):
+            total_states = H + step_idx
+            start = max(0, total_states - window)
+            prefix_end = max(start, H - 1)
+            prefix_states = history_emb[:, start:prefix_end]  # (B, T_p, D)
+            prefix_cond = past_act_emb[:, start:prefix_end]  # (B, T_p, D)
+
+            branch_parts: list[torch.Tensor] = []
+            if start < H:
+                hist_tail = history_emb[:, max(start, H - 1) : H]  # (B, 1, D)
+                branch_parts.append(hist_tail.unsqueeze(1).expand(B, K, -1, D))
+            if rolled:
+                rolled_start = max(0, start - H)
+                branch_parts.extend(rolled[rolled_start:])
+            branch_states = (
+                branch_parts[0] if len(branch_parts) == 1 else torch.cat(branch_parts, dim=2)
+            )
+            act_start = max(0, start - (H - 1))
+            branch_cond = branch_act_emb[:, :, act_start : step_idx + 1]
+
+            prefix_in = (
+                self.pred_input(prefix_states) if self.pred_input is not None else prefix_states
+            )
+            branch_in = (
+                self.pred_input(branch_states) if self.pred_input is not None else branch_states
+            )
+            h_b = self.predictor.predict_branches(
+                prefix_in,
+                branch_in,
+                prefix_cond,
+                branch_cond,
+                backend=backend,
+            )
+            next_state = _apply_head(h_b[:, :, -1:], branch_states[:, :, -1:])  # (B, K, 1, D)
+            rolled.append(next_state)
+
+        preds = torch.cat(rolled, dim=2)  # (B, K, T_b, D)
+        return preds.squeeze(2) if squeeze_time else preds
+
     @torch.no_grad()
     def rollout(self, init_emb: torch.Tensor, action_seq: torch.Tensor) -> torch.Tensor:
         """Autoregressively roll out latent states without gradients (see `autoregressive_rollout`).

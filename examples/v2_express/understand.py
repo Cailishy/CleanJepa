@@ -23,13 +23,17 @@ from torch import nn
 
 from cleanjepa import (
     MaskedPredictor,
+    PredictionGraph,
+    PredictionRelation,
     SIGReg,
     StepProfiler,
     ViTEncoder,
-    estimate_transformer_cost,
+    estimate_branch_attention_cost,
+    estimate_plan_cost,
     gradient_norms,
     latent_diagnostics,
     pick_device,
+    plan_execution,
     prediction_residuals,
 )
 
@@ -118,16 +122,53 @@ def sweep_target_blocks_cost(
                 opt.step()
 
         summary = profiler.summary()
-        pred_cost = estimate_transformer_cost(
-            B, Mc + Mb, pred_dim, depth=3, mlp_ratio=4.0, num_groups=k, bytes_per_elem=4
+        graph = PredictionGraph(
+            tuple(
+                PredictionRelation(
+                    name=f"block_{idx}",
+                    source="context",
+                    target="teacher",
+                    source_indices=ctx_idx,
+                    target_indices=tgt_ids[:, idx],
+                    group="targets",
+                    visibility="isolated",
+                    context_reads_target=predictor.context_reads_target,
+                )
+                for idx in range(k)
+            )
+        )
+        (plan,) = plan_execution(graph)
+        pred_cost = estimate_plan_cost(
+            plan,
+            batch_size=B,
+            prefix_len=Mc,
+            branch_len=Mb,
+            dim=pred_dim,
+            depth=3,
+            mlp_ratio=4.0,
+            bytes_per_elem=4,
+        )
+        shared_cost = estimate_branch_attention_cost(
+            B,
+            Mc,
+            Mb,
+            k,
+            pred_dim,
+            depth=3,
+            strategy="shared_prefix",
+            skip_final_prefix_mlp=True,
+            mlp_ratio=4.0,
+            bytes_per_elem=4,
         )
         rows.append(
             {
                 "K": k,
+                "plan_strategy": plan.strategy,
                 "limiting_stage": profiler.limiting_stage(),
                 "predict_ms": round(summary["predict"].mean_ms, 4),
                 "total_ms": round(sum(s.mean_ms for s in summary.values()), 4),
                 "pred_forward_mflops": round(pred_cost.forward_flops / 1e6, 3),
+                "shared_prefix_mflops": round(shared_cost.forward_flops / 1e6, 3),
                 "pred_act_mib": round(pred_cost.activation_bytes / float(2**20), 3),
             }
         )

@@ -44,7 +44,15 @@ from cleanjepa.configs import (
 )
 
 # Cost analysis (CleanJepa 2.0)
-from cleanjepa.cost import StageSummary, StepProfiler, TransformerCost, estimate_transformer_cost
+from cleanjepa.cost import (
+    VALID_COST_STRATEGIES,
+    StageSummary,
+    StepProfiler,
+    TransformerCost,
+    estimate_branch_attention_cost,
+    estimate_plan_cost,
+    estimate_transformer_cost,
+)
 
 # Data
 from cleanjepa.data import (
@@ -199,6 +207,17 @@ from cleanjepa.planners import (
     hierarchical_horizon_schedules,
 )
 
+# Execution primitives (CleanJepa 2.0)
+from cleanjepa.primitives import (
+    VALID_ATTENTION_BACKENDS,
+    encode_once_and_gather,
+    execute_branch_transformer,
+    gather_tokens,
+    reduce_stat_axes,
+    resolve_target,
+    shared_prefix_sdpa,
+)
+
 # Probes
 from cleanjepa.probes import (
     AttentiveProbe,
@@ -234,13 +253,16 @@ from cleanjepa.regularizers import (
 
 # Prediction relations (CleanJepa 2.0)
 from cleanjepa.relations import (
+    VALID_EXECUTION_STRATEGIES,
     VALID_VISIBILITIES,
     EquivalenceCheck,
+    ExecutionPlan,
     PredictionGraph,
     PredictionRelation,
     VisibilityCheck,
     check_step_equivalence,
     check_visibility,
+    plan_execution,
     visibility_attention_mask,
 )
 
@@ -264,6 +286,7 @@ from cleanjepa.systems import (
     default_fp8_module_filter,
     fused_apply_rope,
     fused_apply_rope_qk,
+    fused_branch_prefix_attention,
     fused_rdmreg_loss,
     fused_sigreg_epps_pulley,
     strip_fp8_tensor,
@@ -311,9 +334,12 @@ __all__ = [
     "save_config",
     "to_dict",
     # Cost analysis (CleanJepa 2.0)
+    "VALID_COST_STRATEGIES",
     "StageSummary",
     "StepProfiler",
     "TransformerCost",
+    "estimate_branch_attention_cost",
+    "estimate_plan_cost",
     "estimate_transformer_cost",
     # Data
     "FrozenFeatureDataset",
@@ -441,6 +467,14 @@ __all__ = [
     "build_planner",
     "decreasing_horizon_schedule",
     "hierarchical_horizon_schedules",
+    # Execution primitives (CleanJepa 2.0)
+    "VALID_ATTENTION_BACKENDS",
+    "encode_once_and_gather",
+    "execute_branch_transformer",
+    "gather_tokens",
+    "reduce_stat_axes",
+    "resolve_target",
+    "shared_prefix_sdpa",
     # Probes
     "AttentiveProbe",
     "DenseLinearProbe",
@@ -457,13 +491,16 @@ __all__ = [
     "file_fingerprint",
     "run_metadata",
     # Prediction relations (CleanJepa 2.0)
+    "VALID_EXECUTION_STRATEGIES",
     "VALID_VISIBILITIES",
     "EquivalenceCheck",
+    "ExecutionPlan",
     "PredictionGraph",
     "PredictionRelation",
     "VisibilityCheck",
     "check_step_equivalence",
     "check_visibility",
+    "plan_execution",
     "visibility_attention_mask",
     # Regularizers
     "DSReg",
@@ -497,6 +534,7 @@ __all__ = [
     "default_fp8_module_filter",
     "fused_apply_rope",
     "fused_apply_rope_qk",
+    "fused_branch_prefix_attention",
     "fused_rdmreg_loss",
     "fused_sigreg_epps_pulley",
     "strip_fp8_tensor",

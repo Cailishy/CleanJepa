@@ -84,6 +84,8 @@ from torch.utils.data import (
 from cleanjepa import (
     EMAEncoder,
     MLPProjector,
+    PredictionGraph,
+    PredictionRelation,
     all_gather_with_grad,
     build_encoder,
     build_objective,
@@ -91,12 +93,16 @@ from cleanjepa import (
     cleanup_distributed,
     enable_fast_math,
     eval_mode,
+    gather_tokens,
     gpu_normalize_pixels,
     import_encoder_modules,
     init_distributed,
     latent_diagnostics,
     maybe_compile,
     pick_device,
+    plan_execution,
+    prediction_residuals,
+    resolve_target,
     run_metadata,
     synchronize,
 )
@@ -319,25 +325,72 @@ def masked_forward_loss(
     use_amp: bool,
     reg_weight: float,
     gather_reg: bool = False,
+    compute_residuals: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, float]]:
     """Run one masked-prediction forward step (I-JEPA) and return losses and diagnostic tensors.
+
+    Constructs a `PredictionGraph` of `PredictionRelation`s and derives target gathering,
+    stop-gradient, and predictor execution from `plan_execution(graph)` as one source of truth.
 
     Returns:
         `(loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats)` where `diag_emb` has shape
         `(B, D)` for `latent_diagnostics`.
     """
     batch_size = pixels.size(0)
+    target_node = "teacher" if ema is not None else "online"
+    stop_grad_target = ema is not None
+    ctx_reads_tgt = bool(getattr(unwrap_model(pred_run), "context_reads_target", True))
     if independent_targets:
         ctx_idx, tgt_blocks = masker(
             batch_size, generator=mask_gen, device=device, return_blocks=True
         )
-        tgt_idx_3d = torch.stack(tgt_blocks, dim=1)  # (B, K, Mb)
-        tgt_flat_idx = tgt_idx_3d.reshape(batch_size, -1)  # (B, K * Mb)
+        graph = PredictionGraph(
+            tuple(
+                PredictionRelation(
+                    name=f"target_block_{k}",
+                    source="context",
+                    target=target_node,
+                    source_indices=ctx_idx,
+                    target_indices=blk,
+                    group="targets",
+                    visibility="isolated",
+                    context_reads_target=ctx_reads_tgt,
+                    stop_gradient_target=stop_grad_target,
+                )
+                for k, blk in enumerate(tgt_blocks)
+            )
+        )
     else:
         ctx_idx, tgt_flat_idx = masker(
             batch_size, generator=mask_gen, device=device, return_blocks=False
         )
-        tgt_idx_3d = None
+        graph = PredictionGraph(
+            (
+                PredictionRelation(
+                    name="targets",
+                    source="context",
+                    target=target_node,
+                    source_indices=ctx_idx,
+                    target_indices=tgt_flat_idx,
+                    group="targets",
+                    visibility="full",
+                    context_reads_target=True,
+                    stop_gradient_target=stop_grad_target,
+                ),
+            )
+        )
+
+    (plan,) = plan_execution(graph)
+    rel0 = plan.relations[0]
+    assert rel0.source_indices is not None
+    is_isolated = plan.visibility == "isolated"
+    if is_isolated:
+        tgt_indices = torch.stack(
+            [r.target_indices for r in plan.relations if r.target_indices is not None], dim=1
+        )  # (B, K, Mb)
+    else:
+        assert rel0.target_indices is not None
+        tgt_indices = rel0.target_indices  # (B, Mt)
 
     extra_stats: dict[str, float] = {}
     if ema is not None:
@@ -347,14 +400,18 @@ def masked_forward_loss(
         ):
             h = ema(pixels, return_tokens="patches")  # (B, N, D)
             h_norm = F.layer_norm(h.float(), (h.size(-1),))
-            gather_idx = tgt_flat_idx.unsqueeze(-1).expand(-1, -1, h_norm.size(-1))
-            tgt = torch.gather(h_norm, 1, gather_idx)
+            tgt = resolve_target(
+                gather_tokens(h_norm, tgt_indices), stop_gradient=plan.stop_gradient_target
+            )
         with autocast_context(device, amp_dtype, enabled=use_amp):
-            ctx = enc_run(pixels, mask_indices=ctx_idx, return_tokens="patches")
-            if tgt_idx_3d is not None:
-                pred = pred_run(ctx, ctx_idx, tgt_idx_3d).reshape(batch_size, -1, h_norm.size(-1))
-            else:
-                pred = pred_run(ctx, ctx_idx, tgt_flat_idx)
+            ctx = enc_run(pixels, mask_indices=rel0.source_indices, return_tokens="patches")
+            pred = pred_run(
+                ctx,
+                rel0.source_indices,
+                tgt_indices,
+                independent_targets=is_isolated,
+                context_reads_target=plan.context_reads_target,
+            )
             pred_loss = F.smooth_l1_loss(pred.float(), tgt)
         reg_loss = torch.zeros((), device=device, dtype=torch.float32)
         loss = pred_loss
@@ -363,18 +420,27 @@ def masked_forward_loss(
         with autocast_context(device, amp_dtype, enabled=use_amp):
             h = enc_run(pixels, return_tokens="patches")  # (B, N, D)
             h_norm = F.layer_norm(h.float(), (h.size(-1),))
-            gather_idx = tgt_flat_idx.unsqueeze(-1).expand(-1, -1, h_norm.size(-1))
-            tgt = torch.gather(h_norm, 1, gather_idx)
-            ctx = enc_run(pixels, mask_indices=ctx_idx, return_tokens="patches")
-            if tgt_idx_3d is not None:
-                pred = pred_run(ctx, ctx_idx, tgt_idx_3d).reshape(batch_size, -1, h_norm.size(-1))
-            else:
-                pred = pred_run(ctx, ctx_idx, tgt_flat_idx)
+            tgt = resolve_target(
+                gather_tokens(h_norm, tgt_indices), stop_gradient=plan.stop_gradient_target
+            )
+            ctx = enc_run(pixels, mask_indices=rel0.source_indices, return_tokens="patches")
+            pred = pred_run(
+                ctx,
+                rel0.source_indices,
+                tgt_indices,
+                independent_targets=is_isolated,
+                context_reads_target=plan.context_reads_target,
+            )
             pred_loss = F.smooth_l1_loss(pred.float(), tgt)
             reg_emb = all_gather_with_grad(h.mean(dim=1)) if gather_reg else h.mean(dim=1)
             reg_loss, extra_stats = call_regularizer(objective, reg_emb)
             loss = pred_loss + reg_weight * reg_loss
         diag_emb = h.detach().float().mean(dim=1)  # (B, D)
+
+    if compute_residuals:
+        res = prediction_residuals(pred, tgt, group_dim=1)
+        extra_stats["nmse"] = float(res["nmse_mean"].item())
+        extra_stats["r2"] = float(res["r2_mean"].item())
 
     cos_sim = F.cosine_similarity(pred.detach().float(), tgt.detach().float(), dim=-1).mean()
     return loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats
@@ -456,6 +522,11 @@ def validate(
     sum_pred = 0.0
     sum_reg = 0.0
     sum_cos = 0.0
+    sum_nmse = 0.0
+    sum_r2 = 0.0
+    residual_samples = 0
+    fallback_nmse: float | None = None
+    fallback_r2: float | None = None
     diag_batches: list[torch.Tensor] = []
 
     try:
@@ -470,20 +541,30 @@ def validate(
                 if is_masked:
                     assert predictor is not None
                     px = gpu_normalize_pixels(images, img_size=cfg.encoder.img_size)
-                    loss, pred_loss, reg_loss, cos_sim, diag_emb, _ = masked_forward_loss(
-                        pixels=px,
-                        enc_run=encoder,
-                        pred_run=predictor,
-                        ema=ema,
-                        objective=objective,
-                        masker=masker,
-                        mask_gen=val_mask_gen,
-                        independent_targets=independent_targets,
-                        device=device,
-                        amp_dtype=amp_dtype,
-                        use_amp=use_amp,
-                        reg_weight=cfg.objective.weight,
+                    loss, pred_loss, reg_loss, cos_sim, diag_emb, batch_extra = (
+                        masked_forward_loss(
+                            pixels=px,
+                            enc_run=encoder,
+                            pred_run=predictor,
+                            ema=ema,
+                            objective=objective,
+                            masker=masker,
+                            mask_gen=val_mask_gen,
+                            independent_targets=independent_targets,
+                            device=device,
+                            amp_dtype=amp_dtype,
+                            use_amp=use_amp,
+                            reg_weight=cfg.objective.weight,
+                            compute_residuals=True,
+                        )
                     )
+                    if bsz >= 2:
+                        sum_nmse += batch_extra["nmse"] * bsz
+                        sum_r2 += batch_extra["r2"] * bsz
+                        residual_samples += bsz
+                    elif fallback_nmse is None:
+                        fallback_nmse = batch_extra["nmse"]
+                        fallback_r2 = batch_extra["r2"]
                 else:
                     assert projector is not None
                     loss, pred_loss, reg_loss, cos_sim, diag_emb, _ = multiview_forward_loss(
@@ -515,7 +596,7 @@ def validate(
         return {}
     all_diag = torch.cat(diag_batches, dim=0)
     diag = latent_diagnostics(all_diag)
-    return {
+    metrics: dict[str, float] = {
         "val_loss": sum_loss / total_samples,
         "val_pred_loss": sum_pred / total_samples,
         "val_reg_loss": sum_reg / total_samples,
@@ -523,6 +604,14 @@ def validate(
         "val_eff_rank": float(diag["eff_rank"].item()),
         "val_emb_std": float(diag["emb_std"].item()),
     }
+    if is_masked:
+        if residual_samples > 0:
+            metrics["val_nmse"] = sum_nmse / residual_samples
+            metrics["val_r2"] = sum_r2 / residual_samples
+        elif fallback_nmse is not None and fallback_r2 is not None:
+            metrics["val_nmse"] = fallback_nmse
+            metrics["val_r2"] = fallback_r2
+    return metrics
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -924,11 +1013,17 @@ def main(argv: Sequence[str] | None = None) -> None:
                         use_amp=use_amp,
                     )
                     if val_metrics and is_main:
+                        res_msg = (
+                            f" val_nmse={val_metrics['val_nmse']:.3f}"
+                            f" val_r2={val_metrics['val_r2']:.3f}"
+                            if "val_nmse" in val_metrics
+                            else ""
+                        )
                         print(
                             f"epoch {epoch:02d}/{cfg.epochs} val | "
                             f"val_loss={val_metrics['val_loss']:.4f} "
                             f"val_pred={val_metrics['val_pred_loss']:.4f} "
-                            f"val_cos={val_metrics['val_cos_sim']:.3f} "
+                            f"val_cos={val_metrics['val_cos_sim']:.3f}{res_msg} "
                             f"val_eff_rank={val_metrics['val_eff_rank']:.2f} "
                             f"val_std={val_metrics['val_emb_std']:.3f}"
                         )

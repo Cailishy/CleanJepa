@@ -331,6 +331,9 @@ def test_pretrain_image_ijepa_end_to_end_and_keep_last(tmp_path: Path) -> None:
     for row in val_rows:
         assert math.isfinite(float(row["val_loss"]))
         assert float(row["val_eff_rank"]) > 1.0
+        assert math.isfinite(float(row["val_nmse"]))
+        assert math.isfinite(float(row["val_r2"]))
+        assert float(row["val_r2"]) == pytest.approx(1.0 - float(row["val_nmse"]), abs=1e-5)
 
 
 def test_pretrain_image_imagefolder_temp_tensors(tmp_path: Path) -> None:
@@ -629,3 +632,73 @@ def test_bench_speed_image_pretrain_lejepa_use_triton_smoke(tmp_path: Path) -> N
     assert result["method"] == "lejepa"
     assert result["config"]["use_triton"] is True
     assert result["images_per_s"] > 0.0
+
+
+def test_pretrain_image_masked_relations_shared_prefix_and_val_residuals() -> None:
+    from torch.utils.data import DataLoader
+
+    from cleanjepa import EMAEncoder, MaskedPredictor, MultiBlock2DMasker, ViTEncoder
+
+    mod = _load_recipe("pretrain_image")
+    torch.manual_seed(0)
+    enc = ViTEncoder(img_size=32, patch_size=8, embed_dim=32, depth=1, heads=4, use_cls_token=False)
+    pred = MaskedPredictor(
+        num_tokens=16, enc_dim=32, pred_dim=16, depth=2, heads=4,
+        independent_targets=True, context_reads_target=False,
+    )
+    ema = EMAEncoder(enc)
+    masker = MultiBlock2DMasker(grid_size=4, num_targets=2, min_keep=2)
+    pixels = torch.randn(4, 3, 32, 32)
+    gen = torch.Generator().manual_seed(0)
+
+    loss, pred_loss, reg_loss, cos_sim, diag_emb, extra = mod.masked_forward_loss(
+        pixels=pixels,
+        enc_run=enc,
+        pred_run=pred,
+        ema=ema,
+        objective=ema,
+        masker=masker,
+        mask_gen=gen,
+        independent_targets=True,
+        device=torch.device("cpu"),
+        amp_dtype=torch.float32,
+        use_amp=False,
+        reg_weight=0.0,
+        compute_residuals=True,
+    )
+    assert math.isfinite(float(loss.item()))
+    assert torch.equal(loss, pred_loss) and float(reg_loss.item()) == 0.0
+    assert math.isfinite(float(cos_sim.item()))
+    assert diag_emb.shape == (4, 32)
+    assert math.isfinite(extra["nmse"]) and math.isfinite(extra["r2"])
+    assert extra["r2"] == pytest.approx(1.0 - extra["nmse"], abs=1e-5)
+
+    loss.backward()
+    assert enc.patch_embed.weight.grad is not None
+    assert pred.out_proj.weight.grad is not None
+
+    # validate() reports val_nmse/val_r2 without altering CPU RNG state or train mode.
+    cfg = mod.resolve_config(load_config(TrainConfig, REPO_ROOT / "configs" / "ijepa_vit_b.yaml"))
+    cfg.encoder.img_size = 32
+    cfg.encoder.patch_size = 8
+    val_loader = DataLoader(torch.rand(8, 3, 32, 32), batch_size=4)
+    rng_before = torch.get_rng_state()
+    enc.train()
+    pred.train()
+    val_metrics = mod.validate(
+        cfg=cfg,
+        val_loader=val_loader,
+        encoder=enc,
+        predictor=pred,
+        projector=None,
+        ema=ema,
+        objective=ema,
+        masker=masker,
+        device=torch.device("cpu"),
+        amp_dtype=torch.float32,
+        use_amp=False,
+    )
+    assert torch.equal(torch.get_rng_state(), rng_before)
+    assert enc.training and pred.training
+    assert math.isfinite(val_metrics["val_nmse"]) and math.isfinite(val_metrics["val_r2"])
+    assert val_metrics["val_r2"] == pytest.approx(1.0 - val_metrics["val_nmse"], abs=1e-5)

@@ -240,6 +240,7 @@ def test_v2_express_three_reference_workloads(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(mod.F, "smooth_l1_loss", record)
     out = mod.main(["--device", "cpu", "--steps", "2"])
     assert not torch.equal(targets[-1], targets[-2])
+    assert out["masked"]["plan_strategy"] == "shared_prefix"
     assert out["masked"]["loop_vs_packed_equiv"] is True
     assert out["masked"]["isolated_visibility_passed"] is True
     assert out["masked"]["joint_leak_detected"] is True
@@ -249,6 +250,17 @@ def test_v2_express_three_reference_workloads(monkeypatch: pytest.MonkeyPatch) -
     assert out["action"]["bidirectional_leak_detected"] is True
     assert out["action"]["branch_prefix_match"] is True
     assert out["action"]["branch_future_diverged"] is True
+    assert out["action"]["shared_prefix_branch_equiv"] is True
+
+    custom = out["custom_unknown_jepa"]
+    assert custom["plan_strategy"] == "shared_prefix"
+    assert custom["can_share_prefix"] is True
+    assert custom["loop_vs_planned_equiv"] is True
+    assert custom["isolated_visibility_passed"] is True
+    assert custom["joint_leak_detected"] is True
+    assert custom["plan_forward_mflops"] > 0.0
+    assert custom["target_var"] > 0.0
+    assert custom["r2"] == pytest.approx(1.0 - custom["nmse"], abs=1e-5)
 
 
 def test_v2_understand_diagnostics_and_cost_sweep() -> None:
@@ -264,11 +276,12 @@ def test_v2_understand_diagnostics_and_cost_sweep() -> None:
     sweep = mod.sweep_target_blocks_cost(torch.device("cpu"), blocks=(1, 2, 4), repeats=2)["sweep"]
     mflops = [row["pred_forward_mflops"] for row in sweep]
     assert mflops[0] < mflops[1] < mflops[2]
+    assert all(row["shared_prefix_mflops"] <= row["pred_forward_mflops"] for row in sweep)
     assert all(row["limiting_stage"] in {"encode", "predict", "loss", "backward", "step"} for row in sweep)
 
 
 def test_v2_execute_shared_prefix_equivalence_across_two_workloads() -> None:
-    """CleanJepa 2.0 Milestone 3 shared-prefix path matches reference outputs and gradients on both workloads."""
+    """CleanJepa 2.0 Milestone 3 compares all 4 execution paths with exact gradient parity."""
     mod = _load_example_module("v2_express/execute")
 
     for vis in ("isolated", "causal", "full"):
@@ -283,16 +296,18 @@ def test_v2_execute_shared_prefix_equivalence_across_two_workloads() -> None:
             depth=2,
             repeats=2,
         )
-        expected = {"folded"} if vis == "full" else {"folded", "shared_prefix"}
+        expected = {"folded"} if vis == "full" else {"folded", "packed_masked", "shared_prefix"}
         assert row["equivalence"].keys() == expected
         assert row["timings"].keys() == expected | {"loop"}
         assert row["isolation_passed"]
+        assert row["plan_strategy"] == ("folded_batch" if vis == "full" else "shared_prefix")
         for eq in row["equivalence"].values():
             assert eq["passed"] and eq["max_grad_delta"] < 1e-5
         for timing in row["timings"].values():
             assert 0 < timing["p10_ms"] <= timing["median_ms"] <= timing["p90_ms"]
         if vis != "full":
             assert row["analytical_flops_ratio"] > 1
+            assert row["analytical_mflops"]["shared_prefix"] < row["analytical_mflops"]["packed_masked"]
             folded = row["timings"]["folded"]["median_ms"]
-            packed = row["timings"]["shared_prefix"]["median_ms"]
-            assert row["speedup_vs_folded"]["shared_prefix"] == pytest.approx(folded / packed)
+            shared = row["timings"]["shared_prefix"]["median_ms"]
+            assert row["speedup_vs_folded"]["shared_prefix"] == pytest.approx(folded / shared)

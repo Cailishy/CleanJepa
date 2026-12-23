@@ -14,6 +14,7 @@ from cleanjepa.systems.mps_kernels import (
     mps_sigreg_epps_pulley,
     mps_visreg_shape_loss,
 )
+from cleanjepa.systems.prefix_attn_kernel import fused_branch_prefix_attention
 from cleanjepa.systems.rdmreg_kernel import fused_rdmreg_loss
 from cleanjepa.systems.scaling import (
     FP8_RECIPES,
@@ -37,6 +38,7 @@ __all__ = [
     "default_fp8_module_filter",
     "fused_apply_rope",
     "fused_apply_rope_qk",
+    "fused_branch_prefix_attention",
     "fused_rdmreg_loss",
     "fused_sigreg_epps_pulley",
     "mps_rdmreg_loss",

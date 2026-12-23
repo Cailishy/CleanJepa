@@ -1470,3 +1470,398 @@ def test_world_models_expose_unified_public_contract():
         action_dim = 9
 
     assert eval_plan.model_action_dim(_CustomWorldModel()) == 9
+
+
+def test_v2_public_exports():
+    import cleanjepa
+    import cleanjepa.systems as systems
+
+    expected_top = (
+        "VALID_EXECUTION_STRATEGIES",
+        "ExecutionPlan",
+        "plan_execution",
+        "VALID_COST_STRATEGIES",
+        "estimate_branch_attention_cost",
+        "estimate_plan_cost",
+        "VALID_ATTENTION_BACKENDS",
+        "encode_once_and_gather",
+        "execute_branch_transformer",
+        "gather_tokens",
+        "reduce_stat_axes",
+        "resolve_target",
+        "shared_prefix_sdpa",
+        "fused_branch_prefix_attention",
+    )
+    for name in expected_top:
+        assert hasattr(cleanjepa, name), f"Missing cleanjepa.{name}"
+        assert name in cleanjepa.__all__, f"Missing {name} in cleanjepa.__all__"
+    assert hasattr(systems, "fused_branch_prefix_attention")
+    assert "fused_branch_prefix_attention" in systems.__all__
+
+
+def test_masked_predictor_shared_prefix_and_forward_relations():
+    from cleanjepa import (
+        PredictionGraph,
+        PredictionRelation,
+        check_step_equivalence,
+        check_visibility,
+        visibility_attention_mask,
+    )
+
+    torch.manual_seed(0)
+    B, N, Mc, K, Mb, D, Dp = 2, 24, 8, 3, 4, 16, 24
+    pred_default = MaskedPredictor(N, D, pred_dim=Dp, depth=2, heads=3, independent_targets=True)
+    pred_shared = MaskedPredictor(
+        N, D, pred_dim=Dp, depth=2, heads=3, independent_targets=True, context_reads_target=False
+    )
+    assert list(pred_shared.state_dict()) == list(pred_default.state_dict())
+    pred_shared.load_state_dict(pred_default.state_dict())
+
+    ctx = torch.randn(B, Mc, D, requires_grad=True)
+    perm = torch.stack([torch.randperm(N) for _ in range(B)])
+    ctx_idx = perm[:, :Mc]
+    tgt_blocks = perm[:, Mc : Mc + K * Mb].reshape(B, K, Mb)
+    targets = torch.randn(B, K, Mb, D)
+
+    # Reference K-pass loop with isolated visibility (context never attends to target).
+    iso_mask = visibility_attention_mask(Mc, Mb, visibility="isolated")
+
+    def ref_isolated_loop():
+        pos = pred_shared.pos_embed.expand(B, -1, -1)
+        c = pred_shared.in_proj(ctx) + torch.gather(pos, 1, ctx_idx.unsqueeze(-1).expand(-1, -1, Dp))
+        outs = []
+        for k in range(K):
+            t_pos = torch.gather(pos, 1, tgt_blocks[:, k].unsqueeze(-1).expand(-1, -1, Dp))
+            x = torch.cat([c, pred_shared.mask_token[0] + t_pos], dim=1)
+            for blk in pred_shared.blocks:
+                x = blk(x, attn_mask=iso_mask)
+            outs.append(pred_shared.out_proj(pred_shared.norm(x[:, Mc:])))
+        out = torch.stack(outs, dim=1)
+        return out, (out - targets).square().mean()
+
+    def opt_shared_forward():
+        out = pred_shared(ctx, ctx_idx, tgt_blocks)
+        return out, (out - targets).square().mean()
+
+    tracked = [*pred_shared.parameters(), ctx]
+    eq = check_step_equivalence(ref_isolated_loop, opt_shared_forward, tracked)
+    assert eq.passed, eq
+
+    # Visibility isolation and deliberate leak control.
+    perturbed = tgt_blocks.clone()
+    perturbed[:, 1] = tgt_blocks[:, 2].flip(1)
+    vis_ok = check_visibility(
+        lambda c, b: pred_shared(c, ctx_idx, b)[:, 0],
+        (ctx.detach(), tgt_blocks),
+        (ctx.detach(), perturbed),
+        grad_input_index=0,
+    )
+    assert vis_ok.passed
+    vis_leak = check_visibility(
+        lambda c, b: pred_shared(c, ctx_idx, b, independent_targets=False, context_reads_target=True)[:, 0],
+        (ctx.detach(), tgt_blocks),
+        (ctx.detach(), perturbed),
+        grad_input_index=0,
+    )
+    assert not vis_leak.passed
+
+    # forward_relations: isolated shared-prefix, isolated bidirectional, full, and mixed lengths.
+    iso_graph = PredictionGraph(
+        tuple(
+            PredictionRelation(
+                name=f"b{k}",
+                source="ctx",
+                target="tgt",
+                source_indices=ctx_idx,
+                target_indices=tgt_blocks[:, k],
+                group="g",
+                visibility="isolated",
+                context_reads_target=False,
+            )
+            for k in range(K)
+        )
+    )
+    eq_rel = check_step_equivalence(
+        ref_isolated_loop,
+        lambda: (
+            (out := torch.stack(list(pred_shared.forward_relations(ctx, iso_graph).values()), dim=1)),
+            (out - targets).square().mean(),
+        ),
+        tracked,
+    )
+    assert eq_rel.passed, eq_rel
+
+    bidir_graph = PredictionGraph(
+        tuple(
+            PredictionRelation(
+                name=f"b{k}",
+                source="ctx",
+                target="tgt",
+                source_indices=ctx_idx,
+                target_indices=tgt_blocks[:, k],
+                group="g",
+                visibility="isolated",
+                context_reads_target=True,
+            )
+            for k in range(K)
+        )
+    )
+    with torch.no_grad():
+        bidir_out = torch.stack(list(pred_default.forward_relations(ctx, bidir_graph).values()), dim=1)
+        assert torch.allclose(bidir_out, pred_default(ctx, ctx_idx, tgt_blocks), atol=1e-5)
+
+        full_rel = PredictionRelation(
+            name="all",
+            source="ctx",
+            target="tgt",
+            source_indices=ctx_idx,
+            target_indices=tgt_blocks.reshape(B, K * Mb),
+            visibility="full",
+        )
+        full_out = pred_default.forward_relations(ctx, [full_rel])["all"]
+        assert torch.allclose(
+            full_out,
+            pred_default(ctx, ctx_idx, tgt_blocks.reshape(B, K * Mb), independent_targets=False),
+            atol=1e-5,
+        )
+
+        # Mixed target lengths yield multiple plans and preserve relation order.
+        mixed = [
+            PredictionRelation(
+                name="short", source="ctx", target="tgt", source_indices=ctx_idx,
+                target_indices=tgt_blocks[:, 0, :2], visibility="isolated", context_reads_target=False,
+            ),
+            PredictionRelation(
+                name="long", source="ctx", target="tgt", source_indices=ctx_idx,
+                target_indices=tgt_blocks[:, 1], visibility="isolated", context_reads_target=False,
+            ),
+        ]
+        mixed_out = pred_shared.forward_relations(ctx, mixed)
+        assert list(mixed_out) == ["short", "long"]
+        assert torch.allclose(mixed_out["short"], pred_shared(ctx, ctx_idx, tgt_blocks[:, 0, :2], independent_targets=False), atol=1e-5)
+        assert torch.allclose(mixed_out["long"], pred_shared(ctx, ctx_idx, tgt_blocks[:, 1], independent_targets=False), atol=1e-5)
+
+    with pytest.raises(ValueError, match="source_indices"):
+        pred_shared.forward_relations(
+            ctx, [PredictionRelation(name="bad", source="ctx", target="tgt", target_indices=tgt_blocks[:, 0])]
+        )
+
+
+def test_ar_predictor_predict_branches_parity_and_isolation():
+    from cleanjepa import check_step_equivalence, check_visibility
+
+    torch.manual_seed(0)
+    B, T_p, K, T_b, D = 2, 4, 3, 3, 16
+    pred = ARPredictor(num_frames=8, embed_dim=D, depth=2, heads=2, dim_head=8, mlp_dim=32, dropout=0.0)
+    with torch.no_grad():
+        for blk in pred.layers:
+            torch.nn.init.normal_(blk.ada[-1].weight, std=0.2)
+            torch.nn.init.normal_(blk.ada[-1].bias, std=0.2)
+
+    prefix = torch.randn(B, T_p, D, requires_grad=True)
+    branches = torch.randn(B, K, T_b, D, requires_grad=True)
+    prefix_cond = torch.randn(B, T_p, D, requires_grad=True)
+    branch_cond = torch.randn(B, K, T_b, D, requires_grad=True)
+    targets = torch.randn(B, K, T_b, D)
+    tracked = [*pred.parameters(), prefix, branches, prefix_cond, branch_cond]
+
+    def ref_loop():
+        outs = [
+            pred(
+                torch.cat([prefix, branches[:, k]], dim=1),
+                torch.cat([prefix_cond, branch_cond[:, k]], dim=1),
+            )[:, T_p:]
+            for k in range(K)
+        ]
+        out = torch.stack(outs, dim=1)
+        return out, (out - targets).square().mean()
+
+    for backend in ("sdpa", "auto"):
+        eq = check_step_equivalence(
+            ref_loop,
+            lambda b=backend: (
+                (out := pred.predict_branches(prefix, branches, prefix_cond, branch_cond, backend=b)),
+                (out - targets).square().mean(),
+            ),
+            tracked,
+        )
+        assert eq.passed, (backend, eq)
+
+    # Verify prefix reuse (MLP called once on T_p in layer 0, skipped completely for prefix on last layer).
+    mlp_shapes: list[tuple[int, ...]] = []
+    hooks = [blk.mlp.register_forward_hook(lambda _m, inp, _o: mlp_shapes.append(tuple(inp[0].shape))) for blk in pred.layers]
+    try:
+        with torch.no_grad():
+            pred.predict_branches(prefix, branches, prefix_cond, branch_cond)
+    finally:
+        for h in hooks:
+            h.remove()
+    assert mlp_shapes == [(B, T_p, D), (B, K, T_b, D), (B, K, T_b, D)]
+
+    # Empty prefix (T_p=0) also matches reference.
+    empty_p = prefix[:, :0]
+    empty_pc = prefix_cond[:, :0]
+    with torch.no_grad():
+        got_empty = pred.predict_branches(empty_p, branches, empty_pc, branch_cond)
+        ref_empty = torch.stack([pred(branches[:, k], branch_cond[:, k]) for k in range(K)], dim=1)
+        assert torch.allclose(got_empty, ref_empty, atol=1e-5)
+
+    # Branch isolation and within-branch causality.
+    pert_b = branches.detach().clone()
+    pert_bc = branch_cond.detach().clone()
+    pert_b[:, 1] += 2.0
+    pert_bc[:, 1] -= 3.0
+    vis_branch = check_visibility(
+        lambda p, b, pc, bc: pred.predict_branches(p, b, pc, bc)[:, 0],
+        (prefix.detach(), branches.detach(), prefix_cond.detach(), branch_cond.detach()),
+        (prefix.detach(), pert_b, prefix_cond.detach(), pert_bc),
+        grad_input_index=0,
+    )
+    assert vis_branch.passed
+
+    future_b = branches.detach().clone()
+    future_bc = branch_cond.detach().clone()
+    future_b[:, :, 1:] += 2.0
+    future_bc[:, :, 1:] -= 2.0
+    vis_causal = check_visibility(
+        lambda p, b, pc, bc: pred.predict_branches(p, b, pc, bc)[:, :, :1],
+        (prefix.detach(), branches.detach(), prefix_cond.detach(), branch_cond.detach()),
+        (prefix.detach(), future_b, prefix_cond.detach(), future_bc),
+        grad_input_index=0,
+    )
+    assert vis_causal.passed
+
+    with pytest.raises(ValueError, match="num_frames"):
+        pred.predict_branches(
+            torch.randn(B, 6, D), torch.randn(B, K, 4, D), torch.randn(B, 6, D), torch.randn(B, K, 4, D)
+        )
+
+
+@pytest.mark.parametrize("head_mode", ["direct", "residual"])
+def test_jepa_world_model_predict_branches_parity(head_mode):
+    from cleanjepa import check_step_equivalence
+    from cleanjepa.models.jepa import autoregressive_rollout
+
+    torch.manual_seed(0)
+    B, H, K, A, D = 2, 3, 4, 2, 16
+    wm = JEPAWorldModel(
+        _tiny_encoder(),
+        action_dim=A,
+        embed_dim=D,
+        history_size=3,
+        representation="cls",
+        head_mode=head_mode,
+        predictor_head="linear",
+        predictor_depth=2,
+        predictor_heads=2,
+        predictor_dim_head=8,
+        predictor_mlp_dim=32,
+        projector_hidden_dim=32,
+        dropout=0.0,
+    )
+    with torch.no_grad():
+        for blk in wm.predictor.layers:
+            torch.nn.init.normal_(blk.ada[-1].weight, std=0.2)
+            torch.nn.init.normal_(blk.ada[-1].bias, std=0.2)
+        if head_mode == "residual":
+            torch.nn.init.normal_(wm.pred_head.weight, std=0.1)
+
+    hist = torch.randn(B, H, D, requires_grad=True)
+    past_act = torch.randn(B, H - 1, A, requires_grad=True)
+    next_act = torch.randn(B, K, A, requires_grad=True)
+    tgt_1 = torch.randn(B, K, D)
+    params = [*wm.predictor.parameters(), *wm.action_encoder.parameters(), *wm.pred_head.parameters()]
+
+    # Mode 1: single-step 3D branch_actions (B, K, A) -> (B, K, D).
+    eq_1 = check_step_equivalence(
+        lambda: (
+            (
+                out := torch.stack(
+                    [
+                        wm.predict(
+                            hist,
+                            wm.encode_actions(torch.cat([past_act, next_act[:, k : k + 1]], dim=1)),
+                        )[:, -1]
+                        for k in range(K)
+                    ],
+                    dim=1,
+                )
+            ),
+            (out - tgt_1).square().mean(),
+        ),
+        lambda: (
+            (out := wm.predict_branches(hist, next_act, past_actions=past_act)),
+            (out - tgt_1).square().mean(),
+        ),
+        [*params, hist, past_act, next_act],
+    )
+    assert eq_1.passed, eq_1
+
+    # Mode 2: multi-step rollout 4D branch_actions (B, K, T_b=4, A) crossing history_size=3.
+    roll_act = torch.randn(B, K, 4, A, requires_grad=True)
+    tgt_roll = torch.randn(B, K, 4, D)
+    eq_roll = check_step_equivalence(
+        lambda: (
+            (
+                out := torch.stack(
+                    [
+                        autoregressive_rollout(
+                            wm, hist, torch.cat([past_act, roll_act[:, k]], dim=1)
+                        )[:, H:]
+                        for k in range(K)
+                    ],
+                    dim=1,
+                )
+            ),
+            (out - tgt_roll).square().mean(),
+        ),
+        lambda: (
+            (out := wm.predict_branches(hist, roll_act, past_actions=past_act)),
+            (out - tgt_roll).square().mean(),
+        ),
+        [*params, hist, past_act, roll_act],
+    )
+    assert eq_roll.passed, eq_roll
+
+    # Mode 3: teacher-forced multi-branch (branch_emb provided).
+    tf_hist = torch.randn(B, 1, D, requires_grad=True)
+    tf_past = torch.randn(B, 1, A, requires_grad=True)
+    tf_branch_emb = torch.randn(B, K, 2, D, requires_grad=True)
+    tf_branch_act = torch.randn(B, K, 2, A, requires_grad=True)
+    tgt_tf = torch.randn(B, K, 2, D)
+    eq_tf = check_step_equivalence(
+        lambda: (
+            (
+                out := torch.stack(
+                    [
+                        wm.predict(
+                            torch.cat([tf_hist, tf_branch_emb[:, k]], dim=1),
+                            wm.encode_actions(torch.cat([tf_past, tf_branch_act[:, k]], dim=1)),
+                        )[:, 1:]
+                        for k in range(K)
+                    ],
+                    dim=1,
+                )
+            ),
+            (out - tgt_tf).square().mean(),
+        ),
+        lambda: (
+            (
+                out := wm.predict_branches(
+                    tf_hist, tf_branch_act, past_actions=tf_past, branch_emb=tf_branch_emb
+                )
+            ),
+            (out - tgt_tf).square().mean(),
+        ),
+        [*params, tf_hist, tf_past, tf_branch_emb, tf_branch_act],
+    )
+    assert eq_tf.passed, eq_tf
+
+
+def test_jepa_world_model_predict_branches_rejects_patches():
+    wm = JEPAWorldModel(
+        _tiny_encoder(), action_dim=2, embed_dim=16, history_size=2, representation="patches", pool=2,
+        predictor_depth=1, predictor_heads=2, predictor_dim_head=8, predictor_mlp_dim=32, projector_hidden_dim=32,
+    )
+    with pytest.raises(ValueError, match="representation='cls'"):
+        wm.predict_branches(torch.randn(2, 2, 16), torch.randn(2, 3, 2))

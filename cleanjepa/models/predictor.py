@@ -6,6 +6,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from cleanjepa.primitives import VALID_ATTENTION_BACKENDS, shared_prefix_sdpa
+from cleanjepa.systems.prefix_attn_kernel import fused_branch_prefix_attention
+
 
 def _modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return x * (1.0 + scale) + shift
@@ -175,6 +178,118 @@ class ARPredictor(nn.Module):
         for blk in self.layers:
             h = blk(h, cond, is_causal=True)
         return self.norm(h)
+
+    def predict_branches(
+        self,
+        prefix: torch.Tensor,
+        branches: torch.Tensor,
+        prefix_cond: torch.Tensor,
+        branch_cond: torch.Tensor,
+        *,
+        backend: str = "auto",
+    ) -> torch.Tensor:
+        """Predict `K` causal future branches sharing one history prefix via `shared_prefix_sdpa`.
+
+        Computes AdaLN modulation, QKV projections, causal self-attention, output projection, and
+        MLP for `prefix` ONCE per layer (skipping dead final-layer prefix self-attention, `to_out`,
+        and `mlp`), matching `K` independent passes of
+        `forward(cat([prefix, branches[:, k]], dim=1), cat([prefix_cond, branch_cond[:, k]], dim=1))[:, T_p:]`.
+        Exact numerical parity holds when `eval()` is active or `dropout=0.0` (attention dropout is
+        not applied inside `shared_prefix_sdpa`).
+
+        Args:
+            prefix: `(B, T_p, D)` shared history embeddings (`T_p >= 0`).
+            branches: `(B, K, T_b, D)` candidate future branch embeddings (`T_b >= 1`).
+            prefix_cond: `(B, T_p, D)` action conditioning for `prefix`.
+            branch_cond: `(B, K, T_b, D)` action conditioning for `branches`.
+            backend: Attention backend (`"auto"`, `"sdpa"`, or `"triton"`).
+
+        Returns:
+            `(B, K, T_b, D)` predicted branch representations.
+        """
+        if backend not in VALID_ATTENTION_BACKENDS:
+            raise ValueError(
+                f"Unknown backend={backend!r}; expected one of {VALID_ATTENTION_BACKENDS}."
+            )
+        if prefix.ndim != 3:
+            raise ValueError(f"prefix must be 3D (B, T_p, D), got shape {tuple(prefix.shape)}.")
+        if branches.ndim != 4:
+            raise ValueError(
+                f"branches must be 4D (B, K, T_b, D), got shape {tuple(branches.shape)}."
+            )
+        if prefix_cond.shape != prefix.shape:
+            raise ValueError(
+                f"prefix_cond shape {tuple(prefix_cond.shape)} must match prefix shape "
+                f"{tuple(prefix.shape)}."
+            )
+        if branch_cond.shape != branches.shape:
+            raise ValueError(
+                f"branch_cond shape {tuple(branch_cond.shape)} must match branches shape "
+                f"{tuple(branches.shape)}."
+            )
+        B, T_p, D = prefix.shape
+        B_b, K, T_b, D_b = branches.shape
+        if B != B_b or D != D_b:
+            raise ValueError(
+                f"prefix shape {tuple(prefix.shape)} and branches shape {tuple(branches.shape)} "
+                "must agree on batch size B and embed_dim D."
+            )
+        if T_p + T_b > self.frame_pos.size(1):
+            raise ValueError(
+                f"T_p + T_b ({T_p + T_b}) exceeds ARPredictor num_frames ({self.frame_pos.size(1)})."
+            )
+
+        h_p = prefix + self.frame_pos[:, :T_p]  # (B, T_p, D)
+        h_b = branches + self.frame_pos[:, T_p : T_p + T_b].unsqueeze(1)  # (B, K, T_b, D)
+        num_layers = len(self.layers)
+        use_triton = backend != "sdpa"
+
+        for layer_idx, blk in enumerate(self.layers):
+            is_last = layer_idx == num_layers - 1
+
+            if T_p > 0:
+                sm_p, cm_p, gm_p, sf_p, cf_p, gf_p = blk.ada(prefix_cond).chunk(6, dim=-1)
+                hp_in = blk.attn_norm(_modulate(blk.norm1(h_p), sm_p, cm_p))  # (B, T_p, D)
+                q_p_raw, k_p_raw, v_p_raw = blk.to_qkv(hp_in).chunk(3, dim=-1)
+                k_p = k_p_raw.reshape(B, T_p, blk.heads, blk.dim_head).transpose(1, 2)
+                v_p = v_p_raw.reshape(B, T_p, blk.heads, blk.dim_head).transpose(1, 2)
+                if not is_last:
+                    q_p = q_p_raw.reshape(B, T_p, blk.heads, blk.dim_head).transpose(1, 2)
+            else:
+                empty_p = h_p.new_empty((B, blk.heads, 0, blk.dim_head))
+                q_p = k_p = v_p = empty_p
+
+            sm_b, cm_b, gm_b, sf_b, cf_b, gf_b = blk.ada(branch_cond).chunk(6, dim=-1)
+            hb_in = blk.attn_norm(_modulate(blk.norm1(h_b), sm_b, cm_b))  # (B, K, T_b, D)
+            q_b_raw, k_b_raw, v_b_raw = blk.to_qkv(hb_in).chunk(3, dim=-1)
+            q_b = q_b_raw.reshape(B, K, T_b, blk.heads, blk.dim_head).transpose(2, 3)
+            k_b = k_b_raw.reshape(B, K, T_b, blk.heads, blk.dim_head).transpose(2, 3)
+            v_b = v_b_raw.reshape(B, K, T_b, blk.heads, blk.dim_head).transpose(2, 3)
+
+            if is_last:
+                attn_b = fused_branch_prefix_attention(
+                    q_b, k_p, v_p, k_b, v_b, causal_branches=True, use_triton=use_triton
+                )
+            else:
+                attn_p, attn_b = shared_prefix_sdpa(
+                    q_p,
+                    k_p,
+                    v_p,
+                    q_b,
+                    k_b,
+                    v_b,
+                    causal_prefix=True,
+                    causal_branches=True,
+                    backend=backend,
+                )
+                if T_p > 0:
+                    h_p = h_p + gm_p * blk.to_out(attn_p.transpose(1, 2).reshape(B, T_p, -1))
+                    h_p = h_p + gf_p * blk.mlp(_modulate(blk.norm2(h_p), sf_p, cf_p))
+
+            h_b = h_b + gm_b * blk.to_out(attn_b.transpose(2, 3).reshape(B, K, T_b, -1))
+            h_b = h_b + gf_b * blk.mlp(_modulate(blk.norm2(h_b), sf_b, cf_b))
+
+        return self.norm(h_b)
 
 
 class TokenPredictor(nn.Module):
