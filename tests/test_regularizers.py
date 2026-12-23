@@ -185,8 +185,24 @@ def test_visreg_regularizes_each_time_step_and_token_across_the_batch():
         reg(torch.zeros(4))
 
 
-def test_ema_syncs_buffers_and_stays_in_eval_mode():
-    online = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.BatchNorm1d(4), torch.nn.Dropout(0.5))
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_ema_matches_per_parameter_updates(dtype):
+    online = nn.ModuleList([nn.Linear(4, 3), nn.Linear(3, 2, dtype=dtype)])
+    ema = EMAEncoder(online)
+    expected = [p.clone() for p in ema.target.parameters()]
+    for momentum in (0.0, 0.996, 0.9, 1.0):
+        with torch.no_grad():
+            for ref, param in zip(expected, online.parameters(), strict=True):
+                param.add_(torch.randn_like(param))
+                ref.mul_(momentum).add_(param, alpha=1.0 - momentum)
+        ema.update(online, momentum)
+        for actual, ref in zip(ema.target.parameters(), expected, strict=True):
+            assert torch.equal(actual, ref)
+
+
+@pytest.mark.parametrize("affine", [True, False])
+def test_ema_syncs_buffers_and_stays_in_eval_mode(affine):
+    online = nn.Sequential(nn.BatchNorm1d(4, affine=affine), nn.Dropout(0.5))
     ema = EMAEncoder(online).train()
     assert not any(m.training for m in ema.target.modules())
     online(torch.randn(16, 4) + 3.0)

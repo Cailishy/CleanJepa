@@ -35,8 +35,12 @@ class EMAEncoder(nn.Module):
 
     @torch.no_grad()
     def update(self, online_encoder: nn.Module, momentum: float) -> None:
-        for p_t, p_o in zip(self.target.parameters(), online_encoder.parameters(), strict=True):
-            p_t.data.mul_(momentum).add_(p_o.data, alpha=1.0 - momentum)
+        pairs = list(zip(self.target.parameters(), online_encoder.parameters(), strict=True))
+        if pairs:
+            # Batch the two original operations separately to preserve their rounding order.
+            target, online = zip(*pairs, strict=True)
+            torch._foreach_mul_(target, momentum)
+            torch._foreach_add_(target, online, alpha=1.0 - momentum)
         # Buffers (e.g. BatchNorm statistics) are already running values, so copy them directly.
         for b_t, b_o in zip(self.target.buffers(), online_encoder.buffers(), strict=True):
             b_t.copy_(b_o)
