@@ -455,3 +455,73 @@ def test_make_grad_scaler_and_autocast_context_compat(monkeypatch):
         pass
     with autocast_context(torch.device("mps"), "none"):
         pass
+
+
+def test_validate_pretrain_resume_dataset_fingerprint_and_legacy():
+    from cleanjepa.configs import TrainConfig, to_dict
+    from cleanjepa.training import PRETRAIN_RESUME_FREE_KEYS, validate_pretrain_resume
+
+    fmt = "cleanjepa.pretrain_image/v1"
+    cfg = TrainConfig(epochs=4)
+    cfg.data.source = "imagefolder"
+    cfg.data.path = "/old/location/images"
+    cfg.data.split = "train"
+    saved_fp = {"dir_files": 20, "dir_sha256": "a" * 64, "num_samples": 18}
+    ckpt = {
+        "format": fmt,
+        "config": to_dict(cfg),
+        "epoch": 1,
+        "global_step": 10,
+        "provenance": {"data_path": cfg.data.path, "dataset_fingerprint": dict(saved_fp)},
+    }
+
+    # Relocated data.path with identical provenance["dataset_fingerprint"] is accepted.
+    relocated = TrainConfig(epochs=4)
+    relocated.data.source = "imagefolder"
+    relocated.data.path = "/relocated/location/images"
+    relocated.data.split = "train"
+    assert validate_pretrain_resume(
+        ckpt,
+        relocated,
+        fmt,
+        PRETRAIN_RESUME_FREE_KEYS,
+        dataset_fingerprint=dict(saved_fp),
+    ) == (2, 10, None)
+
+    # Known-answer fingerprint mismatches (hash, file count, or split sample count) are rejected.
+    for bad_fp in (
+        {"dir_files": 20, "dir_sha256": "b" * 64, "num_samples": 18},
+        {"dir_files": 21, "dir_sha256": "a" * 64, "num_samples": 18},
+        {"dir_files": 20, "dir_sha256": "a" * 64, "num_samples": 20},
+    ):
+        with pytest.raises(SystemExit, match="dataset mismatch"):
+            validate_pretrain_resume(
+                ckpt,
+                relocated,
+                fmt,
+                PRETRAIN_RESUME_FREE_KEYS,
+                dataset_fingerprint=bad_fp,
+            )
+
+    # Legacy checkpoints without provenance or provenance["dataset_fingerprint"] remain resumable.
+    different_fp = {"dir_files": 99, "dir_sha256": "c" * 64, "num_samples": 99}
+    for legacy_ckpt in (
+        {k: v for k, v in ckpt.items() if k != "provenance"},
+        {**ckpt, "provenance": None},
+        {**ckpt, "provenance": {"data_path": cfg.data.path}},
+        {**ckpt, "provenance": {"dataset_fingerprint": None}},
+    ):
+        assert validate_pretrain_resume(
+            legacy_ckpt,
+            relocated,
+            fmt,
+            PRETRAIN_RESUME_FREE_KEYS,
+            dataset_fingerprint=different_fp,
+        ) == (2, 10, None)
+
+    # Omitting dataset_fingerprint preserves backward compatibility for direct callers.
+    assert validate_pretrain_resume(ckpt, relocated, fmt, PRETRAIN_RESUME_FREE_KEYS) == (
+        2,
+        10,
+        None,
+    )

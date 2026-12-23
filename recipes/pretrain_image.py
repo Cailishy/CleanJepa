@@ -733,6 +733,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         total_steps = cfg.epochs * steps_per_epoch
         mask_gen = torch.Generator().manual_seed(cfg.system.seed + 1)
 
+        data_fp = dataset_fingerprint(
+            cfg.data.path or None,
+            source=cfg.data.source,
+            split=cfg.data.split,
+            num_samples=None if is_iterable else len(train_ds),
+        )
         start_epoch = 1
         global_step = 0
         wsd_cooldown_start_step: int | None = None
@@ -746,6 +752,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 CHECKPOINT_FORMAT,
                 RESUME_FREE_KEYS,
                 is_wsd_cooldown=is_wsd_cooldown,
+                dataset_fingerprint=data_fp,
             )
             raw_encoder.load_state_dict(resume_ckpt["encoder"])
             if raw_predictor is not None and "predictor" in resume_ckpt:
@@ -833,12 +840,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "data_source": cfg.data.source,
             "data_path": cfg.data.path,
             "world_size": world_size,
-            "dataset_fingerprint": dataset_fingerprint(
-                cfg.data.path or None,
-                source=cfg.data.source,
-                split=cfg.data.split,
-                num_samples=None if is_iterable else len(train_ds),
-            ),
+            "dataset_fingerprint": data_fp,
         }
 
         independent_targets = bool(cfg.predictor.extra.get("independent_targets", False))

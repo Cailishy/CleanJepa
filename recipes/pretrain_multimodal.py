@@ -743,6 +743,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         bidirectional = bool(p_extra["bidirectional"])
         total_steps = cfg.epochs * steps_per_epoch
 
+        data_fp = dataset_fingerprint(
+            cfg.data.path or None,
+            source=cfg.data.source,
+            split=cfg.data.split,
+            num_samples=None if is_iterable else len(train_ds),
+        )
         start_epoch = 1
         global_step = 0
         wsd_cooldown_start_step: int | None = None
@@ -757,6 +763,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 RESUME_FREE_KEYS,
                 is_wsd_cooldown=is_wsd_cooldown,
                 saved_config=_resume_config(ckpt["config"]),
+                dataset_fingerprint=data_fp,
             )
             raw_model.load_state_dict(ckpt["model"])
             if ema is not None and "target" in ckpt:
@@ -812,17 +819,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         compile_mode = "default" if cfg.system.compile else "none"
         model_run = maybe_compile(model, compile_mode)
 
-        num_samples = len(train_ds) if not is_iterable else None
         provenance: dict[str, object] = {
             **run_metadata(device),
             "data_source": cfg.data.source,
             "data_path": cfg.data.path,
-            "dataset_fingerprint": dataset_fingerprint(
-                cfg.data.path,
-                source=cfg.data.source,
-                split=cfg.data.split,
-                num_samples=num_samples,
-            ),
+            "dataset_fingerprint": data_fp,
             "world_size": world_size,
             "dist_strategy": dist_strategy if distributed else "none",
         }

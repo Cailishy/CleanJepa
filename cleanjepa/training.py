@@ -121,8 +121,14 @@ def validate_pretrain_resume(
     *,
     is_wsd_cooldown: bool = False,
     saved_config: Mapping[str, Any] | None = None,
+    dataset_fingerprint: Mapping[str, object] | None = None,
 ) -> tuple[int, int, int | None]:
-    """Validate a pretraining checkpoint before resuming and return `(start_epoch, global_step, wsd_start)`."""
+    """Validate a pretraining checkpoint before resuming and return `(start_epoch, global_step, wsd_start)`.
+
+    When `dataset_fingerprint` is provided and `ckpt["provenance"]["dataset_fingerprint"]` is
+    recorded, refuses to resume if the fingerprint differs (allowing relocated `data.path` values
+    with identical contents while preserving legacy checkpoints without a recorded fingerprint).
+    """
     from cleanjepa.configs import config_mismatches
 
     if ckpt.get("format") != expected_format:
@@ -140,6 +146,18 @@ def validate_pretrain_resume(
         details = ", ".join(f"{k}: {old!r} -> {new!r}" for k, (old, new) in mismatches.items())
         raise SystemExit(
             f"--resume config mismatch ({details}); start a new run to change settings."
+        )
+    provenance = ckpt.get("provenance")
+    saved_fp = provenance.get("dataset_fingerprint") if isinstance(provenance, Mapping) else None
+    if (
+        saved_fp is not None
+        and dataset_fingerprint is not None
+        and saved_fp != dataset_fingerprint
+    ):
+        raise SystemExit(
+            "--resume dataset mismatch "
+            f"(checkpoint {saved_fp!r} vs current {dataset_fingerprint!r}); "
+            "start a new run to change datasets."
         )
     if is_wsd_cooldown and int(ckpt["epoch"]) >= cfg.epochs:
         raise SystemExit(
