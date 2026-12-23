@@ -223,21 +223,23 @@ def plan_execution(
     """Derive legal execution plans from a `PredictionGraph` or sequence of `PredictionRelation`s.
 
     Performs pure semantic analysis with zero runtime tensor comparisons:
-    - Groups compatible relations via `PredictionGraph.batch_groups()`.
-    - Enables `"shared_prefix"` only when `len(group) > 1`, `visibility in ("isolated", "causal")`,
-      `not context_reads_target`, and every relation references the same `source_indices` object
-      (including all `None` for a shared whole source node).
-    - Falls back to `"folded_batch"` when `len(group) > 1` shapes match but prefix cannot be shared
-      (e.g. `context_reads_target=True` in bidirectional per-block I-JEPA, or distinct
-      `source_indices` tensors).
-    - Emits `"joint"` for `visibility="full"` when `len(group) == 1` or `source_indices` is shared,
-      and `"single"` for singleton non-full groups.
+    - Groups compatible 2D/`None` relations via `PredictionGraph.batch_groups()`. Candidate groups
+      with 3D `(B, K, Mb)` `target_indices` are split into one plan per relation using branch
+      count `K` (rather than `"single"`).
+    - `"shared_prefix"`: `K > 1`, `visibility in ("isolated", "causal")`,
+      `not context_reads_target`, and identical `source_indices` object across the plan.
+    - `"joint"`: `visibility == "full"` with shared `source_indices` (including singletons and
+      split 3D relations). Grouped compatible `"full"` 2D relations attend jointly across targets;
+      `"isolated"` relations never attend across targets.
+    - `"folded_batch"`: `K > 1` when the prefix cannot be shared (`context_reads_target=True`
+      with `"isolated"`, or distinct `source_indices` objects).
+    - `"single"`: `K <= 1` with non-`"full"` visibility.
 
     Args:
         graph_or_relations: `PredictionGraph` or non-empty sequence of `PredictionRelation`s.
 
     Returns:
-        Ordered list of `ExecutionPlan` objects, one per batch group.
+        Ordered list of `ExecutionPlan` objects (one per 2D/`None` group, one per 3D relation).
     """
     graph = (
         graph_or_relations
@@ -249,41 +251,44 @@ def plan_execution(
         first = group[0]
         vis = first.visibility
         ctx_reads_tgt = bool(first.context_reads_target)
-        # Identity check avoids GPU sync and runtime tensor comparison (see AGENTS.md).
-        same_source_indices = all(r.source_indices is first.source_indices for r in group)
         has_separate_prefix = (
             first.source != first.target
             or first.source_indices is not None
             or first.target_indices is not None
         )
-        can_share_prefix = (
-            len(group) > 1
-            and vis in ("isolated", "causal")
-            and not ctx_reads_tgt
-            and same_source_indices
-        )
-        if can_share_prefix:
-            strategy = "shared_prefix"
-        elif vis == "full":
-            strategy = "joint" if (len(group) == 1 or same_source_indices) else "folded_batch"
-        elif len(group) > 1:
-            strategy = "folded_batch"
+        if first.target_indices is not None and first.target_indices.ndim == 3:
+            subgroups, num_branches = [(r,) for r in group], first.target_indices.size(1)
         else:
-            strategy = "single"
-        plans.append(
-            ExecutionPlan(
-                relations=group,
-                strategy=strategy,
-                visibility=vis,
-                context_reads_target=ctx_reads_tgt,
-                can_share_prefix=can_share_prefix,
-                can_skip_final_prefix_mlp=has_separate_prefix,
-                causal_prefix=vis == "causal",
-                causal_branches=vis == "causal",
-                stop_gradient_target=first.stop_gradient_target,
-                stat_axes=first.stat_axes,
+            subgroups, num_branches = [group], len(group)
+        for sub in subgroups:
+            # Identity check avoids GPU sync and runtime tensor comparison (see AGENTS.md).
+            same_src = all(r.source_indices is sub[0].source_indices for r in sub)
+            can_share = (
+                num_branches > 1
+                and vis in ("isolated", "causal")
+                and not ctx_reads_tgt
+                and same_src
             )
-        )
+            if can_share:
+                strategy = "shared_prefix"
+            elif vis == "full":
+                strategy = "joint" if same_src else "folded_batch"
+            else:
+                strategy = "folded_batch" if num_branches > 1 else "single"
+            plans.append(
+                ExecutionPlan(
+                    relations=sub,
+                    strategy=strategy,
+                    visibility=vis,
+                    context_reads_target=ctx_reads_tgt,
+                    can_share_prefix=can_share,
+                    can_skip_final_prefix_mlp=has_separate_prefix,
+                    causal_prefix=vis == "causal",
+                    causal_branches=vis == "causal",
+                    stop_gradient_target=first.stop_gradient_target,
+                    stat_axes=first.stat_axes,
+                )
+            )
     return plans
 
 

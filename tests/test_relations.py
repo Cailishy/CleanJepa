@@ -242,6 +242,31 @@ def test_plan_execution_four_jepa_patterns_and_edge_cases() -> None:
         plan_execution([])
 
 
+def test_plan_execution_3d_target_indices_splits_and_uses_true_k() -> None:
+    B, C, K, M, PR = 2, 4, 3, 2, PredictionRelation
+    ctx_idx, tgt_3d = torch.arange(B * C).reshape(B, C), torch.arange(B * K * M).reshape(B, K, M)
+    for vis, crt, tgt, strategy, share in (
+        ("isolated", False, tgt_3d, "shared_prefix", True),
+        ("causal", False, tgt_3d, "shared_prefix", True),
+        ("isolated", True, tgt_3d, "folded_batch", False),
+        ("full", True, tgt_3d, "joint", False),
+        ("isolated", False, tgt_3d[:, :1], "single", False),
+        ("full", True, tgt_3d[:, :1], "joint", False),
+    ):
+        rel = PR("r", "ctx", "tgt", ctx_idx, tgt, visibility=vis, context_reads_target=crt)
+        (plan,) = plan_execution([rel])
+        assert plan.relations == (rel,) and plan.strategy == strategy
+        assert plan.can_share_prefix is share
+        assert plan.causal_prefix is plan.causal_branches is (vis == "causal")
+    for vis, expected in (("isolated", "shared_prefix"), ("full", "joint")):
+        r0 = PR("a", "ctx", "tgt", ctx_idx, tgt_3d, group="g", visibility=vis)
+        r1 = PR("b", "ctx", "tgt", ctx_idx.clone(), tgt_3d, group="g", visibility=vis)
+        plans = plan_execution([r0, r1])
+        assert [[r.name for r in p.relations] for p in plans] == [["a"], ["b"]]
+        got = [(p.strategy, p.can_share_prefix) for p in plans]
+        assert got == [(expected, vis == "isolated")] * 2
+
+
 def test_visibility_attention_mask_known_answer_matrices() -> None:
     # 2 context tokens + two target blocks of sizes 2 and 1 -> L = 5
     iso = visibility_attention_mask(2, [2, 1], visibility="isolated")

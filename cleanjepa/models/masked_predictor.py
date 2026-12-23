@@ -261,111 +261,91 @@ class MaskedPredictor(nn.Module):
         mask_group: int = 0,
         backend: str = "auto",
     ) -> dict[str, torch.Tensor]:
-        """Execute a `PredictionGraph` or sequence of `PredictionRelation`s from one source of truth.
+        """Execute a `PredictionGraph` or sequence of relations from one source of truth.
 
-        Calls `plan_execution(relations)` and executes each planned group using the relations' own
-        `visibility`, `context_reads_target`, `source_indices`, and `target_indices`.
+        All relations must share one `source` name and one `source_indices` tensor object matching
+        `ctx_tokens`, with `condition=None`. Plans via `plan_execution` (grouped compatible `"full"`
+        2D relations attend jointly; `"isolated"` relations do not; 3D targets run as `K` branches).
 
         Args:
             ctx_tokens: `(B, Mc, D)` encoder outputs at the visible context positions.
-            relations: `PredictionGraph` or non-empty sequence of `PredictionRelation`s, each with
-                non-None 2D `source_indices` `(B, Mc)` and 2D `(B, Mb)` or 3D `(B, K, Mb)`
-                `target_indices`.
+            relations: `PredictionGraph` or non-empty sequence of `PredictionRelation`s with shared
+                `source` and 2D `(B, Mc)` `source_indices`, `condition=None`, and 2D `(B, Mb)` or
+                3D `(B, K, Mb)` `target_indices`.
             mask_group: Index in `[0, G)` of the mask token used at target positions.
-            backend: Attention backend passed to `execute_branch_transformer`
-                (`"auto"`, `"packed"`, `"sdpa"`, or `"triton"`).
+            backend: Attention backend passed to `execute_branch_transformer`.
 
         Returns:
-            Ordered dict mapping each `rel.name` to its predicted tensor of shape `(B, Mb, D)`
-            (for 2D `target_indices`) or `(B, K, Mb, D)` (for 3D `target_indices`).
+            Ordered dict mapping each `rel.name` (input order) to `(B, Mb, D)` or `(B, K, Mb, D)`.
         """
         if not 0 <= mask_group < self.mask_token.size(0):
             raise ValueError(
                 f"mask_group must be in [0, {self.mask_token.size(0)}), got {mask_group}."
             )
-        rel_list = relations.relations if isinstance(relations, PredictionGraph) else tuple(relations)
-        plans = plan_execution(relations)
+        graph = (
+            relations
+            if isinstance(relations, PredictionGraph)
+            else PredictionGraph(tuple(relations))
+        )
+        rel_list = graph.relations
         B, M_ctx, _ = ctx_tokens.shape
+        first = rel_list[0]
+        src_idx = first.source_indices
+        if src_idx is None or src_idx.shape != (B, M_ctx):
+            got = None if src_idx is None else tuple(src_idx.shape)
+            raise ValueError(
+                f"Relation {first.name!r} source_indices must have shape ({B}, {M_ctx}), got {got}."
+            )
         for rel in rel_list:
-            if rel.source_indices is None:
-                raise ValueError(f"Relation {rel.name!r} requires non-None source_indices.")
-            if rel.source_indices.shape != (B, M_ctx):
+            if rel.source != first.source:
                 raise ValueError(
-                    f"Relation {rel.name!r} source_indices must have shape ({B}, {M_ctx}), "
-                    f"got {tuple(rel.source_indices.shape)}."
+                    f"forward_relations requires one source; got {first.source!r} and "
+                    f"{rel.source!r} ({rel.name!r})."
                 )
-            if rel.target_indices is None:
-                raise ValueError(f"Relation {rel.name!r} requires non-None target_indices.")
-            if rel.target_indices.ndim not in (2, 3) or rel.target_indices.size(0) != B:
+            if rel.source_indices is not src_idx:
+                raise ValueError(
+                    f"Relation {rel.name!r} uses a distinct source_indices tensor; share one "
+                    "source_indices object or call forward_relations separately."
+                )
+            if rel.condition is not None:
+                raise ValueError(
+                    f"Relation {rel.name!r} sets condition, which MaskedPredictor cannot consume."
+                )
+            tgt = rel.target_indices
+            if tgt is None or tgt.ndim not in (2, 3) or tgt.size(0) != B:
+                got = None if tgt is None else tuple(tgt.shape)
                 raise ValueError(
                     f"Relation {rel.name!r} target_indices must be 2D ({B}, Mb) or 3D "
-                    f"({B}, K, Mb), got {tuple(rel.target_indices.shape)}."
+                    f"({B}, K, Mb), got {got}."
                 )
 
         pos = self.pos_embed.expand(B, -1, -1)  # (B, N, D_p)
-        ctx_proj = self.in_proj(ctx_tokens)  # (B, Mc, D_p)
+        ctx_emb = self.in_proj(ctx_tokens) + gather_tokens(pos, src_idx)  # (B, Mc, D_p)
         mask_token = self.mask_token[mask_group]  # (1, D_p)
-        ctx_emb_cache: dict[int, torch.Tensor] = {}
-
-        def _embed_ctx(src_idx: torch.Tensor) -> torch.Tensor:
-            key = id(src_idx)
-            cached = ctx_emb_cache.get(key)
-            if cached is None:
-                cached = ctx_proj + gather_tokens(pos, src_idx)
-                ctx_emb_cache[key] = cached
-            return cached
-
         outputs: dict[str, torch.Tensor] = {}
-        for plan in plans:
-            first = plan.relations[0]
-            assert first.source_indices is not None and first.target_indices is not None
-            same_src = all(r.source_indices is first.source_indices for r in plan.relations)
-            if same_src and first.target_indices.ndim == 2:
-                ctx_emb = _embed_ctx(first.source_indices)
-                tgt_idx = torch.stack(
-                    [r.target_indices for r in plan.relations], dim=1
-                )  # (B, K, Mb)
-                tgt_emb = mask_token + gather_tokens(pos, tgt_idx)  # (B, K, Mb, D_p)
-                out = execute_branch_transformer(
-                    self.blocks,
-                    ctx_emb,
-                    tgt_emb,
-                    plan=plan,
-                    backend=backend,
-                    norm=self.norm,
-                    out_proj=self.out_proj,
-                )  # (B, K, Mb, D)
+        for plan in plan_execution(graph):
+            first_tgt = plan.relations[0].target_indices
+            assert first_tgt is not None
+            is_3d = first_tgt.ndim == 3
+            tgt_idx = (
+                first_tgt
+                if is_3d
+                else torch.stack([r.target_indices for r in plan.relations], dim=1)
+            )  # (B, K, Mb)
+            out = execute_branch_transformer(
+                self.blocks,
+                ctx_emb,
+                mask_token + gather_tokens(pos, tgt_idx),
+                plan=plan,
+                backend=backend,
+                norm=self.norm,
+                out_proj=self.out_proj,
+            )  # (B, K, Mb, D)
+            if is_3d:
+                outputs[plan.relations[0].name] = out
+            else:
                 for idx, rel in enumerate(plan.relations):
                     outputs[rel.name] = out[:, idx]
-                continue
-
-            for rel in plan.relations:
-                assert rel.source_indices is not None and rel.target_indices is not None
-                ctx_emb = _embed_ctx(rel.source_indices)
-                if rel.target_indices.ndim == 2:
-                    tgt_emb = mask_token + gather_tokens(pos, rel.target_indices).unsqueeze(1)
-                    out = execute_branch_transformer(
-                        self.blocks,
-                        ctx_emb,
-                        tgt_emb,
-                        plan=plan,
-                        backend=backend,
-                        norm=self.norm,
-                        out_proj=self.out_proj,
-                    )
-                    outputs[rel.name] = out.squeeze(1)
-                else:
-                    tgt_emb = mask_token + gather_tokens(pos, rel.target_indices)
-                    outputs[rel.name] = execute_branch_transformer(
-                        self.blocks,
-                        ctx_emb,
-                        tgt_emb,
-                        plan=plan,
-                        backend=backend,
-                        norm=self.norm,
-                        out_proj=self.out_proj,
-                    )
-
         return {rel.name: outputs[rel.name] for rel in rel_list}
 
     def forward(

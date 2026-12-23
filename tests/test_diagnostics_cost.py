@@ -291,13 +291,12 @@ def test_estimate_plan_cost_3d_targets_separate_sources_and_validation() -> None
         assert c_one.forward_flops == pytest.approx(flops_3d)
 
         for srcs in ((ctx, ctx), (ctx.clone(), ctx.clone())):
-            (p_grp,) = plan_execution([
+            p_grp = plan_execution([
                 PredictionRelation(f"g{i}", "ctx", "tgt", s, tgt_3d, **kw)
                 for i, s in enumerate(srcs)
             ])
-            c_grp = estimate_plan_cost(p_grp, **shape)
-            assert c_grp == estimate_branch_attention_cost(B * 2, C, M, K, D, depth, **ref_kw)
-            assert c_grp.forward_flops == pytest.approx(2.0 * flops_3d)
+            assert len(p_grp) == 2
+            assert all(estimate_plan_cost(p, **shape) == c_one for p in p_grp)
 
         (p_sep,) = plan_execution([
             PredictionRelation(f"d{i}", "ctx", "tgt", ctx.clone(), tgt_2d, **kw) for i in range(2)

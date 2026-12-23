@@ -1663,6 +1663,70 @@ def test_masked_predictor_shared_prefix_and_forward_relations():
     assert built.context_reads_target is False
 
 
+def test_masked_predictor_forward_relations_semantics_errors_and_order():
+    from cleanjepa import PredictionRelation, check_step_equivalence, check_visibility
+
+    torch.manual_seed(1)
+    B, N, Mc, K, Mb, D, Dp, PR = 2, 25, 5, 3, 3, 12, 16, PredictionRelation
+    pred = MaskedPredictor(N, D, pred_dim=Dp, depth=2, heads=2, pos_embed_type="sincos")
+    ctx = torch.randn(B, Mc, D, requires_grad=True)
+    perm = torch.stack([torch.randperm(N) for _ in range(B)])
+    ctx_idx, tgt_3d = perm[:, :Mc], perm[:, Mc : Mc + K * Mb].reshape(B, K, Mb)
+    tgt_pert = tgt_3d.clone()
+    tgt_pert[:, 1] = perm[:, Mc + K * Mb : Mc + K * Mb + Mb]
+    c0, w, tracked = ctx.detach(), torch.randn(B, K, Mb, D), [*pred.parameters(), ctx]
+    fr = pred.forward_relations
+    def _r(name, tgt, vis="isolated", **kw):
+        return PR(name, "ctx", "tgt", ctx_idx, tgt, visibility=vis, **kw)
+    def _rels(blks, vis, crt=None):
+        return [_r(f"r{k}", blks[:, k], vis, group="g", context_reads_target=crt) for k in range(K)]
+    def _vis(fn):
+        return check_visibility(fn, (c0, tgt_3d), (c0, tgt_pert), grad_input_index=0)
+    def _eq(ref_fn, opt_fn):
+        res = check_step_equivalence(
+            lambda: ((o := ref_fn()), (o * w).sum()),
+            lambda: ((o := opt_fn()), (o * w).sum()), tracked,
+        )
+        assert res.passed, res
+    # Grouped 2D full attends jointly (forward/grad parity + leak); isolated blocks leaks.
+    _eq(lambda: pred(ctx, ctx_idx, tgt_3d, independent_targets=False),
+        lambda: torch.stack(list(fr(ctx, _rels(tgt_3d, "full")).values()), dim=1))
+    fv = _vis(lambda c, b: fr(c, _rels(b, "full"))["r0"])
+    assert not fv.passed and fv.max_output_delta > 1e-4 and fv.max_grad_delta > 1e-4
+    for crt in (False, True):
+        assert _vis(lambda c, b, cr=crt: fr(c, _rels(b, "isolated", cr))["r0"]).passed
+    # 3D target_indices: isolated shared-prefix parity + isolation vs full joint leak.
+    iso_3d = _r("b3d", tgt_3d)
+    _eq(lambda: pred(ctx, ctx_idx, tgt_3d, context_reads_target=False),
+        lambda: fr(ctx, [iso_3d])["b3d"])
+    assert _vis(lambda c, b: fr(c, [_r("b", b)])["b"][:, 0]).passed
+    l3 = _vis(lambda c, b: fr(c, [_r("f", b, "full")])["f"][:, 0])
+    assert not l3.passed and l3.max_output_delta > 1e-4 and l3.max_grad_delta > 1e-4
+    # Heterogeneous plans (split 3D, interleaved grouped 2D, singleton 2D) preserve order.
+    het = [
+        iso_3d, _r("a", tgt_3d[:, 0], group="g"), _r("s", tgt_3d[:, 1, :2], "full"),
+        _r("b", tgt_3d[:, 2], group="g"), _r("b2", tgt_3d.flip(1)), _r("f", tgt_3d, "full"),
+    ]
+    with torch.no_grad():
+        out = fr(ctx, het)
+        assert list(out) == [r.name for r in het]
+        ref = pred(ctx, ctx_idx, tgt_3d, context_reads_target=False)
+        refs = {
+            "b3d": ref, "a": ref[:, 0], "b": ref[:, 2], "s": pred(ctx, ctx_idx, tgt_3d[:, 1, :2]),
+            "b2": pred(ctx, ctx_idx, tgt_3d.flip(1), context_reads_target=False),
+            "f": pred(ctx, ctx_idx, tgt_3d, independent_targets=False),
+        }
+        assert all(torch.allclose(out[k], v, atol=1e-5) for k, v in refs.items())
+    # Reject distinct source name, distinct source_indices object (same values), and condition.
+    for rels, match in (
+        ([het[1], PR("x", "other", "tgt", ctx_idx, tgt_3d[:, 1])], "source"),
+        ([het[1], PR("x", "ctx", "tgt", ctx_idx.clone(), tgt_3d[:, 1])], "source_indices"),
+        ([_r("c", tgt_3d[:, 0], condition=torch.randn(B, 2))], "condition"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            fr(ctx, rels)
+
+
 def test_ar_predictor_predict_branches_parity_and_isolation():
     from cleanjepa import check_step_equivalence, check_visibility
 
