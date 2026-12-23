@@ -678,26 +678,21 @@ class HJEPAWorldModel(nn.Module):
     ) -> torch.Tensor:
         """Encode predicted states `(B, S, T, D)` from `from_level` up to `to_level`.
 
-        Matches H-JEPA `LevelCostModel._project_to_goal_space`: front-pads with `W - 1` copies of
-        the initial state for strided projection (or `max(0, W - T)` for dense stride-1
-        projection) so every upper window is full.
+        Front-pads causally with `W - 1` copies of the initial state at each upper level so
+        index `0` aligns with `encode_all_levels` and every subsequent window is full (for both
+        strided and dense stride-1 projection).
         """
         if to_level <= from_level:
             return lower_emb
         B, S = lower_emb.shape[:2]
-        first_upper = self.upper_levels[from_level - 1]
-        w = first_upper.temporal_window_size
-        pad = max(0, w - lower_emb.size(2)) if dense else w - 1
-        if pad > 0:
-            prefix = lower_emb[:, :, :1, :].expand(B, S, pad, lower_emb.size(-1))
-            states = torch.cat([prefix, lower_emb], dim=2)
-        else:
-            states = lower_emb
-
-        cur = states.reshape(B * S, states.size(2), states.size(3))
+        cur = lower_emb.reshape(B * S, lower_emb.size(2), lower_emb.size(3))
         stride_override = 1 if dense else None
         for upper_level in range(from_level + 1, to_level + 1):
             upper = self.upper_levels[upper_level - 2]
+            w = upper.temporal_window_size
+            if w > 1:
+                prefix = cur[:, :1, :].expand(-1, w - 1, -1)
+                cur = torch.cat([prefix, cur], dim=1)
             cur = upper.encode_states(cur, stride=stride_override)
         return cur.reshape(B, S, cur.size(1), cur.size(2))
 
@@ -711,16 +706,17 @@ class HJEPAWorldModel(nn.Module):
     ) -> torch.Tensor:
         """Pool candidate actions `(B, S, T_act, A)` at `from_level` into level `from_level + 1` macro-actions.
 
-        Matches H-JEPA `LevelCostModel._encode_actions_up`: embeds actions with `from_level`'s
-        action embedder, front-pads with zeros to match the state prefix pad, suffix-pads to the
-        padded state length, chunks with the upper level's stride/window, encodes via the upper
-        `action_encoder`, and drops the trailing macro-action pointing past the final state.
+        Matches H-JEPA `LevelCostModel._encode_actions_up` with causal front-padding: embeds
+        actions with `from_level`'s action embedder, front-pads with `W - 1` zeros to match
+        `project_states_up`, suffix-pads to the padded state length, chunks with the upper level's
+        stride/window (or stride 1 when `dense=True`), encodes via the upper `action_encoder`, and
+        drops the trailing macro-action pointing past the final state.
         """
         B, S = lower_actions.shape[:2]
         lower_mod = self.get_level(from_level)
         upper_mod = self.upper_levels[from_level - 1]
         w = upper_mod.temporal_window_size
-        pad = max(0, w - num_states) if dense else w - 1
+        pad = w - 1
         padded_state_len = num_states + pad
 
         act_emb = lower_mod.encode_actions(lower_actions)  # (B, S, T_act, D_lower)

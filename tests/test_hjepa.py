@@ -22,6 +22,7 @@ from cleanjepa import (
     VISReg,
     ViTEncoder,
     build_planner,
+    check_visibility,
     decreasing_horizon_schedule,
     file_fingerprint,
     from_pretrained,
@@ -775,3 +776,287 @@ def test_hierarchical_planner_subgoal_alignment_and_past_actions_validation():
             HierarchicalPlanner(model, **common).plan(
                 init_h3, goal_1, action_dim=2, past_actions=torch.zeros(2, bad_len, 2)
             )
+
+
+@pytest.mark.parametrize("stride,window", [(2, 2), (3, 3)])
+def test_project_states_up_causal_alignment_with_encode_all_levels(stride, window):
+    model = _tiny_hjepa(num_levels=2, strides=(stride,), windows=(window,), history_size=2).eval()
+    torch.manual_seed(11)
+    horizon = 4
+    rollout_px = torch.randn(2, 1 + horizon, 3, 16, 16)
+
+    with torch.no_grad():
+        s_stream = model.level1.encode_pixels(rollout_px).unsqueeze(1)  # (B, 1, 1 + K, D)
+        proj_dense = model.project_states_up(s_stream, from_level=1, to_level=2, dense=True)
+        proj_strided = model.project_states_up(s_stream, from_level=1, to_level=2, dense=False)
+
+        # Dense projection preserves length (1 + K) and matches encode_all_levels causally at every step.
+        assert proj_dense.shape == (2, 1, 1 + horizon, 16)
+        for t in range(1 + horizon):
+            expected = model.encode_all_levels(rollout_px[:, : t + 1])[2]  # (B, 1, D)
+            torch.testing.assert_close(proj_dense[:, 0, t : t + 1, :], expected, atol=1e-6, rtol=1e-5)
+
+        # Strided projection matches encode_all_levels at indices 0, stride, 2*stride, ...
+        expected_strided_len = horizon // stride + 1
+        assert proj_strided.shape == (2, 1, expected_strided_len, 16)
+        for m in range(expected_strided_len):
+            expected = model.encode_all_levels(rollout_px[:, : m * stride + 1])[2]
+            torch.testing.assert_close(proj_strided[:, 0, m : m + 1, :], expected, atol=1e-6, rtol=1e-5)
+
+        # Short horizons (K < window) still produce K predicted states after index 0 under dense=True.
+        short_stream = s_stream[:, :, :2, :]  # K = 1 < window
+        proj_short = model.project_states_up(short_stream, from_level=1, to_level=2, dense=True)
+        assert proj_short.shape == (2, 1, 2, 16)
+        torch.testing.assert_close(
+            proj_short[:, 0, 0:1, :], model.encode_all_levels(rollout_px[:, :1])[2], atol=1e-6, rtol=1e-5
+        )
+        torch.testing.assert_close(
+            proj_short[:, 0, 1:2, :], model.encode_all_levels(rollout_px[:, :2])[2], atol=1e-6, rtol=1e-5
+        )
+
+
+@pytest.mark.parametrize("windows", [(1, 3), (2, 2), (2, 3)])
+def test_project_states_up_multilevel_per_level_padding_and_causality(windows):
+    strides = (2, 2)
+    model = _tiny_hjepa(num_levels=3, strides=strides, windows=windows, history_size=2).eval()
+    torch.manual_seed(17)
+    init_px = torch.randn(2, 1, 3, 16, 16)
+
+    with torch.no_grad():
+        s0 = model.level1.encode_pixels(init_px)  # (B, 1, D)
+        l3_init = model.encode_all_levels(init_px)[3]  # (B, 1, D)
+
+        for horizon in (1, 2, 4):
+            stream = torch.cat([s0, torch.randn(2, horizon, 16)], dim=1).unsqueeze(1)  # (B, 1, 1 + K, D)
+            proj_dense = model.project_states_up(stream, from_level=1, to_level=3, dense=True)
+            assert proj_dense.shape == (2, 1, 1 + horizon, 16)
+            # Single-token l3_init vs multi-token projection differs slightly in FP32 GEMM rounding.
+            torch.testing.assert_close(proj_dense[:, 0, 0:1, :], l3_init, atol=1e-5, rtol=1e-5)
+
+            # Composing single-step projections 1->2->3 equals direct 1->3 projection.
+            via_l2_dense = model.project_states_up(
+                model.project_states_up(stream, from_level=1, to_level=2, dense=True),
+                from_level=2,
+                to_level=3,
+                dense=True,
+            )
+            torch.testing.assert_close(proj_dense, via_l2_dense, atol=1e-6, rtol=1e-6)
+
+            proj_strided = model.project_states_up(stream, from_level=1, to_level=3, dense=False)
+            expected_len = (horizon // strides[0]) // strides[1] + 1
+            assert proj_strided.shape == (2, 1, expected_len, 16)
+            torch.testing.assert_close(proj_strided[:, 0, 0:1, :], l3_init, atol=1e-5, rtol=1e-5)
+            via_l2_strided = model.project_states_up(
+                model.project_states_up(stream, from_level=1, to_level=2, dense=False),
+                from_level=2,
+                to_level=3,
+                dense=False,
+            )
+            torch.testing.assert_close(proj_strided, via_l2_strided, atol=1e-6, rtol=1e-6)
+
+        # Strict causality: perturbing future states past index k must not change projected[:, :, :k+1].
+        stream = torch.cat([s0, torch.randn(2, 4, 16)], dim=1).unsqueeze(1)
+        perturbed = stream.clone()
+        perturbed[:, :, 3:, :] += 5.0
+        base_out = model.project_states_up(stream, from_level=1, to_level=3, dense=True)
+        pert_out = model.project_states_up(perturbed, from_level=1, to_level=3, dense=True)
+        assert torch.equal(base_out[:, :, :3, :], pert_out[:, :, :3, :])
+
+    # Gradient causality and deliberate future-leakage control for the projected initial state.
+    grad_stream = torch.cat([s0, torch.randn(2, 5, 16)], dim=1).unsqueeze(1)
+    future_perturbed = grad_stream.clone()
+    future_perturbed[:, :, 1:, :] = torch.randn_like(future_perturbed[:, :, 1:, :])
+    probe = torch.randn(2, 1, 1, 16)
+
+    def _proj_init(x: torch.Tensor, dense: bool) -> torch.Tensor:
+        return model.project_states_up(x, from_level=1, to_level=3, dense=dense)[:, :, :1, :]
+
+    def _unpadded_init(x: torch.Tensor, dense: bool) -> torch.Tensor:
+        cur = x.reshape(x.size(0) * x.size(1), x.size(2), x.size(3))
+        stride_override = 1 if dense else None
+        for upper in model.upper_levels:
+            cur = upper.encode_states(cur, stride=stride_override)
+        return cur.reshape(x.size(0), x.size(1), cur.size(1), cur.size(2))[:, :, :1, :]
+
+    for dense in (True, False):
+        vis = check_visibility(
+            _proj_init, (grad_stream, dense), (future_perturbed, dense), grad_input_index=0
+        )
+        assert vis.passed and vis.max_output_delta == 0.0 and vis.max_grad_delta == 0.0
+
+        leaf = grad_stream.detach().clone().requires_grad_(True)
+        (grad,) = torch.autograd.grad((_proj_init(leaf, dense) * probe).sum(), leaf)
+        assert grad[:, :, :1, :].abs().max().item() > 1e-4
+        assert torch.equal(grad[:, :, 1:, :], torch.zeros_like(grad[:, :, 1:, :]))
+
+        # Control: omitting causal front-padding leaks future states and gradients into index 0.
+        leak_vis = check_visibility(
+            _unpadded_init, (grad_stream, dense), (future_perturbed, dense), grad_input_index=0
+        )
+        assert not leak_vis.passed and leak_vis.max_output_delta > 1e-4
+        assert leak_vis.max_grad_delta is not None and leak_vis.max_grad_delta > 1e-4
+
+        leak_leaf = grad_stream.detach().clone().requires_grad_(True)
+        (leak_grad,) = torch.autograd.grad(
+            (_unpadded_init(leak_leaf, dense) * probe).sum(), leak_leaf
+        )
+        assert leak_grad[:, :, 1:, :].abs().max().item() > 1e-4
+
+
+def test_project_actions_up_causal_alignment_dense_strided_and_multilevel():
+    model = _tiny_hjepa(num_levels=3, strides=(2, 2), windows=(2, 3), history_size=2).eval()
+    torch.manual_seed(23)
+
+    with torch.no_grad():
+        for from_level, act_dim in ((1, 2), (2, 4)):
+            lower_mod = model.get_level(from_level)
+            upper_mod = model.upper_levels[from_level - 1]
+            stride = upper_mod.temporal_stride
+
+            # Include K=1 (< w) and K=4 (>= w) to check both short and multi-chunk horizons.
+            for horizon in (1, 4):
+                actions = torch.randn(2, 3, horizon, act_dim)  # (B, S, K, A)
+                act_emb = lower_mod.encode_actions(actions)  # (B, S, K, D_lower)
+
+                pooled_dense = model.project_actions_up(
+                    actions, from_level=from_level, num_states=1 + horizon, dense=True
+                )
+                assert pooled_dense.shape == (2, 3, horizon, upper_mod.action_dim)
+                for t in range(horizon):
+                    single_chunk = act_emb[:, :, t : t + 1, :].reshape(6, 1, 1, -1)
+                    mask = torch.zeros(6, 1, 1, dtype=torch.bool)
+                    expected = upper_mod.action_encoder(single_chunk, padding_mask=mask).reshape(
+                        2, 3, upper_mod.action_dim
+                    )
+                    torch.testing.assert_close(pooled_dense[:, :, t, :], expected, atol=1e-6, rtol=1e-5)
+
+                pooled_strided = model.project_actions_up(
+                    actions, from_level=from_level, num_states=1 + horizon, dense=False
+                )
+                n_strided = horizon // stride
+                assert pooled_strided.shape == (2, 3, n_strided, upper_mod.action_dim)
+                for c in range(n_strided):
+                    chunk = act_emb[:, :, c * stride : (c + 1) * stride, :].reshape(6, 1, stride, -1)
+                    mask = torch.zeros(6, 1, stride, dtype=torch.bool)
+                    expected = upper_mod.action_encoder(chunk, padding_mask=mask).reshape(
+                        2, 3, upper_mod.action_dim
+                    )
+                    torch.testing.assert_close(pooled_strided[:, :, c, :], expected, atol=1e-6, rtol=1e-5)
+
+
+def test_project_up_window_one_behavior_preserved():
+    model = _tiny_hjepa(num_levels=3, strides=(2, 2), windows=(1, 1), history_size=2).eval()
+    torch.manual_seed(31)
+    states = torch.randn(2, 3, 5, 16)
+    actions = torch.randn(2, 3, 4, 2)
+
+    with torch.no_grad():
+        for dense in (False, True):
+            stride = 1 if dense else None
+            ref = states.reshape(6, 5, 16)
+            for upper in model.upper_levels:
+                ref = upper.encode_states(ref, stride=stride)
+            ref = ref.reshape(2, 3, ref.size(1), ref.size(2))
+            got = model.project_states_up(states, from_level=1, to_level=3, dense=dense)
+            assert torch.equal(got, ref)
+
+            act_emb = model.level1.encode_actions(actions)
+            act_emb = torch.cat([act_emb, act_emb.new_zeros(2, 3, 1, act_emb.size(-1))], dim=2)
+            s_act = 1 if dense else model.upper_levels[0].temporal_stride
+            n_chunks = (5 - 1) // s_act + 1
+            ref_act, _ = model.upper_levels[0].encode_macro_actions(
+                act_emb.reshape(6, 5, -1), num_chunks=n_chunks, stride=s_act, update_queue=False
+            )
+            ref_act = ref_act.reshape(2, 3, n_chunks, model.upper_levels[0].action_dim)[:, :, :-1, :]
+            got_act = model.project_actions_up(actions, from_level=1, num_states=5, dense=dense)
+            assert torch.equal(got_act, ref_act)
+
+
+def test_hierarchical_planner_with_temporal_window_gt_1_and_short_horizons():
+    torch.manual_seed(0)
+    init_px = torch.randn(1, 1, 3, 16, 16)
+    goal_px = torch.randn(1, 1, 3, 16, 16)
+
+    # 1. 2-level w=2 under eval_budget: late step skips L2 and decays L1 to horizon=1 (< w).
+    m2 = _tiny_hjepa(num_levels=2, strides=(2,), windows=(2,), history_size=2).eval()
+    p2 = HierarchicalPlanner(
+        m2, horizon=2, upper_horizon=2, num_samples=2, n_steps=2, action_cost_weight=0.2, seed=0
+    )
+    act_early = p2.plan(init_px, goal_px, action_dim=2, steps_taken=0, eval_budget=6)
+    act_late = p2.plan(init_px, goal_px, action_dim=2, steps_taken=5, eval_budget=6)
+    assert act_early.shape == (1, 2, 2) and torch.isfinite(act_early).all()
+    assert act_late.shape == (1, 1, 2) and torch.isfinite(act_late).all()
+
+    # 2. 2-level w=3 with cost_level=2 and horizon=2 (< w) succeeds, while strided horizon < stride
+    # still reports the genuine stride mismatch.
+    m2w3 = _tiny_hjepa(num_levels=2, strides=(3,), windows=(3,), history_size=2).eval()
+    act_w3 = HierarchicalPlanner(
+        m2w3, horizon=2, upper_horizon=2, num_samples=2, n_steps=2, cost_level=2, seed=0
+    ).plan(init_px, goal_px, action_dim=2)
+    assert act_w3.shape == (1, 2, 2) and torch.isfinite(act_w3).all()
+    with pytest.raises(ValueError, match="temporal_stride=3"):
+        HierarchicalPlanner(
+            m2w3, horizon=2, upper_horizon=2, num_samples=2, n_steps=1, seed=0
+        ).plan(init_px, goal_px, action_dim=2)
+
+    # 3. 3-level models with w > 1 on level 3 (and on both upper levels): cost_level=3 with short
+    # horizons and full eval_budget lifecycle (early, mid, late steps) with action_cost_weight > 0.
+    for windows in ((1, 3), (2, 2)):
+        m3 = _tiny_hjepa(num_levels=3, strides=(2, 2), windows=windows, history_size=2).eval()
+        for h in (1, 2):
+            act_c3 = HierarchicalPlanner(
+                m3, horizon=h, upper_horizon=2, num_samples=2, n_steps=2, cost_level=3, seed=0
+            ).plan(init_px, goal_px, action_dim=2)
+            assert act_c3.shape == (1, h, 2) and torch.isfinite(act_c3).all()
+        p3 = HierarchicalPlanner(
+            m3, horizon=2, upper_horizon=2, num_samples=2, n_steps=2, action_cost_weight=0.2, seed=0
+        )
+        for step, exp_h in ((0, 2), (3, 2), (5, 1)):
+            act_step = p3.plan(init_px, goal_px, action_dim=2, steps_taken=step, eval_budget=6)
+            assert act_step.shape == (1, exp_h, 2) and torch.isfinite(act_step).all()
+
+    # 4. Known-answer closed-form check with a mean-pooling window=2 upper encoder:
+    # s_0 = (0, 0), s_1 = a_0 -> padded [0, 0, a_0] -> dense idx 1 is 0.5 * a_0.
+    # Reaching goal=(2, -1) in horizon=1 requires a_0 = (4, -2).
+    class _MeanWindowLevel(torch.nn.Module):
+        def __init__(self, stride: int = 1, window: int = 1):
+            super().__init__()
+            self.history_size = 1
+            self.embed_dim = 2
+            self.action_dim = 2
+            self.temporal_stride = stride
+            self.temporal_window_size = window
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+
+        def encode_pixels(self, pixels: torch.Tensor) -> torch.Tensor:
+            return pixels[:, :, 0, 0, :2]
+
+        def encode_states(self, lower_emb: torch.Tensor, *, stride: int | None = None) -> torch.Tensor:
+            s = self.temporal_stride if stride is None else int(stride)
+            w = self.temporal_window_size
+            starts = torch.arange(0, lower_emb.size(1) - w + 1, s, device=lower_emb.device)
+            windows = torch.stack([lower_emb[:, st : st + w] for st in starts.tolist()], dim=1)
+            return windows.mean(dim=2)
+
+        def encode_actions(self, actions: torch.Tensor) -> torch.Tensor:
+            return actions
+
+        def predict(self, emb: torch.Tensor, act_emb: torch.Tensor) -> torch.Tensor:
+            return emb + act_emb
+
+        def get_latent_action_queue(self) -> torch.Tensor | None:
+            return None
+
+    class _ExactWindowHJEPA(HJEPAWorldModel):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.level1 = _MeanWindowLevel(stride=1, window=1)
+            self.upper_levels = torch.nn.ModuleList([_MeanWindowLevel(stride=2, window=2)])
+
+    start = torch.zeros(1, 1, 3, 2, 2)
+    goal = torch.zeros(1, 1, 3, 2, 2)
+    goal[0, 0, 0, 0, :2] = torch.tensor([2.0, -1.0])
+    act_exact = HierarchicalPlanner(
+        _ExactWindowHJEPA(), horizon=1, upper_horizon=2, num_samples=1, n_steps=150, lr=0.2, cost_level=2, seed=0
+    ).plan(start, goal, action_dim=2)
+    assert torch.allclose(act_exact[:, 0], torch.tensor([[4.0, -2.0]]), atol=5e-2)
