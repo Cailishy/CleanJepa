@@ -782,3 +782,69 @@ def test_multiview_forward_loss_fp32_anchor_grads_and_per_view_stats(
     pooled_reg, _ = mod.call_regularizer(var_reg, z_fp32.reshape(-1, 2))
     assert pooled_reg.item() == pytest.approx(15.0, abs=1e-6)
     assert abs(reg_loss.item() - pooled_reg.item()) == pytest.approx(6.0, abs=1e-6)
+
+
+@pytest.mark.parametrize("use_ema", [True, False])
+@pytest.mark.parametrize("crt", [False, True])
+def test_masked_forward_loss_independent_matches_eager(use_ema: bool, crt: bool) -> None:
+    import copy
+
+    import torch.nn.functional as F
+
+    from cleanjepa import EMAEncoder, MaskedPredictor, VICReg, ViTEncoder
+
+    mod = _load_recipe("pretrain_image")
+    torch.manual_seed(0)
+    pixels = torch.randn(2, 3, 16, 16)
+    ctx_idx = torch.tensor([[0, 1, 2], [3, 4, 5]])
+    tgt_blocks = [torch.tensor([[6, 7], [8, 9]]), torch.tensor([[10, 11], [12, 13]])]
+
+    def fixed_masker(batch_size: int, **kw: object) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        assert batch_size == 2 and kw["return_blocks"] is True
+        return ctx_idx, tgt_blocks
+
+    enc = ViTEncoder(img_size=16, patch_size=4, embed_dim=8, depth=1, heads=2, use_cls_token=False)
+    pred = MaskedPredictor(
+        16, 8, pred_dim=8, depth=2, heads=2, independent_targets=True, context_reads_target=crt
+    )
+    ema = EMAEncoder(enc) if use_ema else None
+    if ema is not None:
+        with torch.no_grad():
+            ema.target.patch_embed.weight.mul_(0.5)
+    enc_ref, pred_ref, ema_ref = copy.deepcopy(enc), copy.deepcopy(pred), copy.deepcopy(ema)
+    objective: torch.nn.Module = ema if ema is not None else VICReg()
+    reg_weight = 0.0 if use_ema else 0.25
+
+    loss, pred_loss, reg_loss, _, _, _ = mod.masked_forward_loss(
+        pixels, enc, pred, ema, objective, fixed_masker, torch.Generator().manual_seed(0),
+        independent_targets=True, device=torch.device("cpu"), amp_dtype=torch.float32,
+        use_amp=False, reg_weight=reg_weight,
+    )
+    loss.backward()
+
+    h_ref = (ema_ref if ema_ref is not None else enc_ref)(pixels, return_tokens="patches")
+    hn = F.layer_norm(h_ref.float(), (8,))
+    tgt_ref = torch.stack([hn.gather(1, b.unsqueeze(-1).expand(-1, -1, 8)) for b in tgt_blocks], 1)
+    ctx_ref = enc_ref(pixels, mask_indices=ctx_idx, return_tokens="patches")
+    preds_ref = [
+        pred_ref(ctx_ref, ctx_idx, b, independent_targets=False, context_reads_target=crt)
+        for b in tgt_blocks
+    ]
+    pred_loss_ref = F.smooth_l1_loss(torch.stack(preds_ref, dim=1).float(), tgt_ref)
+    reg_loss_ref = torch.zeros(()) if use_ema else objective(h_ref.mean(dim=1))[0]
+    loss_ref = pred_loss_ref + reg_weight * reg_loss_ref
+    loss_ref.backward()
+
+    for got, ref in ((loss, loss_ref), (pred_loss, pred_loss_ref), (reg_loss, reg_loss_ref)):
+        assert torch.allclose(got, ref, atol=1e-5, rtol=1e-4)
+    assert enc.pos_embed.grad is not None and pred.out_proj.weight.grad is not None
+    if use_ema:
+        assert ema is not None and all(p.grad is None for p in ema.target.parameters())
+        assert enc.pos_embed.grad[:, 6:14].abs().max().item() == 0.0
+    else:
+        assert enc.pos_embed.grad[:, 6:14].abs().max().item() > 0.0
+    for m_a, m_b in ((enc, enc_ref), (pred, pred_ref)):
+        for (k, p), (_, p_r) in zip(m_a.named_parameters(), m_b.named_parameters(), strict=True):
+            assert (p.grad is None) == (p_r.grad is None), k
+            if p.grad is not None and p_r.grad is not None:
+                assert torch.allclose(p.grad, p_r.grad, atol=1e-5, rtol=1e-4), k

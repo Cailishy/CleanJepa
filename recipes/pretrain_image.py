@@ -65,7 +65,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -84,7 +84,6 @@ from torch.utils.data import (
 from cleanjepa import (
     EMAEncoder,
     MLPProjector,
-    PredictionGraph,
     PredictionRelation,
     all_gather_with_grad,
     build_encoder,
@@ -100,7 +99,6 @@ from cleanjepa import (
     latent_diagnostics,
     maybe_compile,
     pick_device,
-    plan_execution,
     prediction_residuals,
     reduce_stat_axes,
     resolve_target,
@@ -330,113 +328,49 @@ def masked_forward_loss(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, float]]:
     """Run one masked-prediction forward step (I-JEPA) and return losses and diagnostic tensors.
 
-    Constructs a `PredictionGraph` of `PredictionRelation`s and derives target gathering,
-    stop-gradient, and predictor execution from `plan_execution(graph)` as one source of truth.
+    Derives target gathering, stop-gradient, and predictor execution from one `PredictionRelation`.
 
     Returns:
         `(loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats)` where `diag_emb` has shape
         `(B, D)` for `latent_diagnostics`.
     """
-    batch_size = pixels.size(0)
-    target_node = "teacher" if ema is not None else "online"
-    stop_grad_target = ema is not None
+    ctx_idx, raw_targets = masker(
+        pixels.size(0), generator=mask_gen, device=device, return_blocks=independent_targets
+    )
     ctx_reads_tgt = bool(getattr(unwrap_model(pred_run), "context_reads_target", True))
-    if independent_targets:
-        ctx_idx, tgt_blocks = masker(
-            batch_size, generator=mask_gen, device=device, return_blocks=True
-        )
-        graph = PredictionGraph(
-            tuple(
-                PredictionRelation(
-                    name=f"target_block_{k}",
-                    source="context",
-                    target=target_node,
-                    source_indices=ctx_idx,
-                    target_indices=blk,
-                    group="targets",
-                    visibility="isolated",
-                    context_reads_target=ctx_reads_tgt,
-                    stop_gradient_target=stop_grad_target,
-                )
-                for k, blk in enumerate(tgt_blocks)
-            )
-        )
-    else:
-        ctx_idx, tgt_flat_idx = masker(
-            batch_size, generator=mask_gen, device=device, return_blocks=False
-        )
-        graph = PredictionGraph(
-            (
-                PredictionRelation(
-                    name="targets",
-                    source="context",
-                    target=target_node,
-                    source_indices=ctx_idx,
-                    target_indices=tgt_flat_idx,
-                    group="targets",
-                    visibility="full",
-                    context_reads_target=True,
-                    stop_gradient_target=stop_grad_target,
-                ),
-            )
-        )
-
-    (plan,) = plan_execution(graph)
-    rel0 = plan.relations[0]
-    assert rel0.source_indices is not None
-    is_isolated = plan.visibility == "isolated"
-    if is_isolated:
-        tgt_indices = torch.stack(
-            [r.target_indices for r in plan.relations if r.target_indices is not None], dim=1
-        )  # (B, K, Mb)
-    else:
-        assert rel0.target_indices is not None
-        tgt_indices = rel0.target_indices  # (B, Mt)
+    rel = PredictionRelation(
+        name="targets",
+        source="context",
+        target="teacher" if ema is not None else "online",
+        source_indices=ctx_idx,
+        target_indices=torch.stack(raw_targets, dim=1) if independent_targets else raw_targets,
+        visibility="isolated" if independent_targets else "full",
+        context_reads_target=ctx_reads_tgt if independent_targets else True,
+        stop_gradient_target=ema is not None,
+    )
+    assert rel.source_indices is not None and rel.target_indices is not None
 
     extra_stats: dict[str, float] = {}
-    if ema is not None:
-        with (
-            torch.no_grad(),
-            autocast_context(device, amp_dtype, enabled=use_amp),
-        ):
-            h = ema(pixels, return_tokens="patches")  # (B, N, D)
-            h_norm = F.layer_norm(h.float(), (h.size(-1),))
-            tgt = resolve_target(
-                gather_tokens(h_norm, tgt_indices), stop_gradient=plan.stop_gradient_target
-            )
-        with autocast_context(device, amp_dtype, enabled=use_amp):
-            ctx = enc_run(pixels, mask_indices=rel0.source_indices, return_tokens="patches")
-            pred = pred_run(
-                ctx,
-                rel0.source_indices,
-                tgt_indices,
-                independent_targets=is_isolated,
-                context_reads_target=plan.context_reads_target,
-            )
-            pred_loss = F.smooth_l1_loss(pred.float(), tgt)
-        reg_loss = torch.zeros((), device=device, dtype=torch.float32)
-        loss = pred_loss
-        diag_emb = h.detach().float().mean(dim=1)  # (B, D)
-    else:
-        with autocast_context(device, amp_dtype, enabled=use_amp):
-            h = enc_run(pixels, return_tokens="patches")  # (B, N, D)
-            h_norm = F.layer_norm(h.float(), (h.size(-1),))
-            tgt = resolve_target(
-                gather_tokens(h_norm, tgt_indices), stop_gradient=plan.stop_gradient_target
-            )
-            ctx = enc_run(pixels, mask_indices=rel0.source_indices, return_tokens="patches")
-            pred = pred_run(
-                ctx,
-                rel0.source_indices,
-                tgt_indices,
-                independent_targets=is_isolated,
-                context_reads_target=plan.context_reads_target,
-            )
-            pred_loss = F.smooth_l1_loss(pred.float(), tgt)
+    with autocast_context(device, amp_dtype, enabled=use_amp):
+        with torch.no_grad() if rel.stop_gradient_target else nullcontext():
+            h = (ema if ema is not None else enc_run)(pixels, return_tokens="patches")
+        tgt_tokens = gather_tokens(F.layer_norm(h.float(), (h.size(-1),)), rel.target_indices)
+        tgt = resolve_target(tgt_tokens, stop_gradient=rel.stop_gradient_target)
+        ctx = enc_run(pixels, mask_indices=rel.source_indices, return_tokens="patches")
+        pred = pred_run(
+            ctx, rel.source_indices, rel.target_indices,
+            independent_targets=rel.visibility == "isolated",
+            context_reads_target=rel.context_reads_target,
+        )
+        pred_loss = F.smooth_l1_loss(pred.float(), tgt)
+        if ema is None:
             reg_emb = all_gather_with_grad(h.mean(dim=1)) if gather_reg else h.mean(dim=1)
             reg_loss, extra_stats = call_regularizer(objective, reg_emb)
             loss = pred_loss + reg_weight * reg_loss
-        diag_emb = h.detach().float().mean(dim=1)  # (B, D)
+        else:
+            reg_loss = torch.zeros((), device=device, dtype=torch.float32)
+            loss = pred_loss
+    diag_emb = h.detach().float().mean(dim=1)  # (B, D)
 
     if compute_residuals:
         res = prediction_residuals(pred, tgt, group_dim=1)
