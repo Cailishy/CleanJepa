@@ -306,8 +306,9 @@ def execute_branch_transformer(
     if num_blocks == 0:
         out = branches
     elif not ctx_reads_tgt and vis in ("isolated", "causal"):
-        h_p = prefix  # (B, C, D)
-        h_b = branches  # (B, K, M, D)
+        KM = K * M
+        L = C + KM
+        x = torch.cat([prefix, branches.reshape(B, KM, D)], dim=1) if C > 0 else branches.reshape(B, KM, D)
         for layer_idx, block in enumerate(blocks):
             parts = _extract_block_parts(block)
             if parts is None:
@@ -327,15 +328,13 @@ def execute_branch_transformer(
             is_last = layer_idx == num_blocks - 1
             skip_prefix_tail = is_last and skip_final
 
-            if C > 0:
-                qkv_p = qkv(norm1(h_p)).reshape(B, C, 3, heads, dh).permute(2, 0, 3, 1, 4)
-                q_p, k_p, v_p = qkv_p.unbind(0)  # each (B, H, C, Dh)
-            else:
-                empty_p = h_p.new_empty((B, heads, 0, dh))
-                q_p = k_p = v_p = empty_p
-
-            qkv_b = qkv(norm1(h_b)).reshape(B, K, M, 3, heads, dh).permute(3, 0, 1, 4, 2, 5)
-            q_b, k_b, v_b = qkv_b.unbind(0)  # each (B, K, H, M, Dh)
+            # Fused single norm1 + qkv GEMM over (B, C + K*M, D) keeps full GEMM utilization.
+            qkv_all = qkv(norm1(x)).reshape(B, L, 3, heads, dh).permute(2, 0, 3, 1, 4)
+            q_all, k_all, v_all = qkv_all.unbind(0)  # each (B, H, C + KM, Dh)
+            q_p, k_p, v_p = q_all[:, :, :C], k_all[:, :, :C], v_all[:, :, :C]  # (B, H, C, Dh)
+            q_b = q_all[:, :, C:].reshape(B, heads, K, M, dh).transpose(1, 2)  # (B, K, H, M, Dh)
+            k_b = k_all[:, :, C:].reshape(B, heads, K, M, dh).transpose(1, 2)
+            v_b = v_all[:, :, C:].reshape(B, heads, K, M, dh).transpose(1, 2)
 
             if skip_prefix_tail:
                 attn_b = _dispatch_branch_prefix_attention(
@@ -347,6 +346,8 @@ def execute_branch_transformer(
                     causal_branches=causal_branches,
                     backend=backend,
                 )
+                x_b = x[:, C:] + proj(attn_b.transpose(2, 3).reshape(B, KM, D))
+                x = x_b + mlp(norm2(x_b))
             else:
                 attn_p, attn_b = shared_prefix_sdpa(
                     q_p,
@@ -359,13 +360,14 @@ def execute_branch_transformer(
                     causal_branches=causal_branches,
                     backend=backend,
                 )
+                attn_b_flat = attn_b.transpose(2, 3).reshape(B, KM, D)
                 if C > 0:
-                    h_p = h_p + proj(attn_p.transpose(1, 2).reshape(B, C, D))
-                    h_p = h_p + mlp(norm2(h_p))
-
-            h_b = h_b + proj(attn_b.transpose(2, 3).reshape(B, K, M, D))
-            h_b = h_b + mlp(norm2(h_b))
-        out = h_b
+                    attn_all = torch.cat([attn_p.transpose(1, 2).reshape(B, C, D), attn_b_flat], dim=1)
+                else:
+                    attn_all = attn_b_flat
+                x = x + proj(attn_all)
+                x = x + mlp(norm2(x))
+        out = (x if skip_final else x[:, C:]).reshape(B, K, M, D)
     elif ctx_reads_tgt and vis == "isolated":
         if C > 0:
             p_rep = prefix.unsqueeze(1).expand(-1, K, -1, -1)  # (B, K, C, D) broadcast view
