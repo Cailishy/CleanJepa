@@ -274,7 +274,9 @@ from cleanjepa.models import intent_action_loss, playwm_heads_loss
 from cleanjepa.models.jepa import autoregressive_rollout
 from cleanjepa.training import (
     append_jsonl,
+    autocast_context,
     export_pretrained_bundle,
+    make_grad_scaler,
     prepare_save_dir,
     prune_checkpoints,
     resolve_amp,
@@ -477,7 +479,7 @@ def validate(
             if pixels.dtype == torch.uint8:
                 pixels = gpu_normalize_pixels(pixels, img_size=img_size)
             actions = batch["action"].to(device, non_blocking=True)
-            with torch.amp.autocast(device_type=device.type, dtype=amp[1], enabled=amp[0]):
+            with autocast_context(device, amp[1], enabled=amp[0]):
                 emb = model.encode_pixels(pixels)
                 pred = model.predict(emb[:, :history_size], model.encode_actions(actions)[:, :history_size])
                 values = {"val_pred_loss": (pred.float() - emb[:, 1 : history_size + 1].float()).pow(2).mean().item()}
@@ -652,11 +654,7 @@ def main() -> None:
         playwm_critic_target.requires_grad_(False)
     total_steps = args.epochs * len(loader)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, warmup_cosine(total_steps, max(1, total_steps // 20)))
-    scaler = (
-        torch.amp.GradScaler("cuda")
-        if (use_scaler and hasattr(torch.amp, "GradScaler"))
-        else (torch.cuda.amp.GradScaler() if use_scaler else None)
-    )
+    scaler = make_grad_scaler(use_scaler)
 
     start_epoch = 1
     global_step = 0
@@ -792,7 +790,7 @@ def main() -> None:
             actions = batch["action"].to(device, non_blocking=True)
             last_pixels, last_actions = pixels, actions
 
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            with autocast_context(device, amp_dtype, enabled=use_amp):
                 prev_action = batch["prev_action"].to(device, non_blocking=True) if args.intact else None
                 pair_pixels = None
                 if args.splitjepa:

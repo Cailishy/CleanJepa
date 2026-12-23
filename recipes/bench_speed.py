@@ -55,7 +55,6 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -85,6 +84,7 @@ from cleanjepa import (
 )
 from cleanjepa.accel import pick_device, synchronize
 from cleanjepa.models import MaskedPredictor
+from cleanjepa.training import autocast_context, make_grad_scaler
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -212,12 +212,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def _autocast_ctx(device: torch.device, dtype: torch.dtype, enabled: bool):
-    if not enabled:
-        return nullcontext()
-    return torch.autocast(device_type=device.type, dtype=dtype, enabled=True)
-
-
 def _maybe_apply_fp8(module: torch.nn.Module, args: argparse.Namespace) -> torch.nn.Module:
     """Convert eligible linears to FP8 before compilation when `--amp fp8` is selected."""
     if args.amp == "fp8":
@@ -236,7 +230,7 @@ def _benchmark_image_pretrain(
 
     cuda = device.type == "cuda"
     use_amp = args.amp != "none"
-    scaler = torch.amp.GradScaler("cuda", enabled=args.amp == "fp16") if cuda else None
+    scaler = make_grad_scaler(cuda and args.amp == "fp16")
     mask_gen = torch.Generator().manual_seed(0)
 
     if args.method == "ijepa":
@@ -293,12 +287,12 @@ def _benchmark_image_pretrain(
             ctx_idx, tgt_idx = masker(args.batch_size, generator=mask_gen, device=device)
             with (
                 torch.no_grad(),
-                _autocast_ctx(device, dtype, use_amp),
+                autocast_context(device, dtype, enabled=use_amp),
             ):
                 h = ema(pixels, return_tokens="patches")
                 h = F.layer_norm(h.float(), (h.size(-1),))
                 tgt = torch.gather(h, 1, tgt_idx.unsqueeze(-1).expand(-1, -1, h.size(-1)))
-            with _autocast_ctx(device, dtype, use_amp):
+            with autocast_context(device, dtype, enabled=use_amp):
                 ctx = enc_run(pixels, mask_indices=ctx_idx, return_tokens="patches")
                 pred = pred_run(ctx, ctx_idx, tgt_idx, num_target_blocks=num_target_blocks)
                 loss = F.smooth_l1_loss(pred.float(), tgt)
@@ -366,7 +360,7 @@ def _benchmark_image_pretrain(
             num_views = len(all_views)
             num_global = len(global_views)
             stacked = gpu_normalize_pixels(torch.cat(all_views, dim=0))
-            with _autocast_ctx(device, dtype, use_amp):
+            with autocast_context(device, dtype, enabled=use_amp):
                 feats = enc_run(stacked, return_tokens="cls")
                 z = (
                     proj_run(feats).reshape(num_views, args.batch_size, -1).transpose(0, 1)
@@ -414,7 +408,7 @@ def _benchmark_video_pretrain(
 
     cuda = device.type == "cuda"
     use_amp = args.amp != "none"
-    scaler = torch.amp.GradScaler("cuda", enabled=args.amp == "fp16") if cuda else None
+    scaler = make_grad_scaler(cuda and args.amp == "fp16")
     mask_gen = torch.Generator().manual_seed(0)
 
     encoder = VideoViTEncoder(
@@ -478,12 +472,12 @@ def _benchmark_video_pretrain(
         ctx_idx, tgt_idx = masker(args.batch_size, generator=mask_gen, device=device)
         with (
             torch.no_grad(),
-            _autocast_ctx(device, dtype, use_amp),
+            autocast_context(device, dtype, enabled=use_amp),
         ):
             h = ema(video)
             h = F.layer_norm(h.float(), (h.size(-1),))
             tgt = torch.gather(h, 1, tgt_idx.unsqueeze(-1).expand(-1, -1, h.size(-1)))
-        with _autocast_ctx(device, dtype, use_amp):
+        with autocast_context(device, dtype, enabled=use_amp):
             ctx = enc_run(video, mask_indices=ctx_idx)
             pred = pred_run(ctx, ctx_idx, tgt_idx)
             loss = F.l1_loss(pred.float(), tgt)
@@ -591,13 +585,13 @@ def main(argv: list[str] | None = None) -> None:
             T = args.history_size + 1
             sigreg = SIGReg().to(device)
         optimizer = make_adamw(model.parameters(), lr=5e-5, weight_decay=1e-3, device=device)
-        scaler = torch.amp.GradScaler("cuda", enabled=args.amp == "fp16") if cuda else None
+        scaler = make_grad_scaler(cuda and args.amp == "fp16")
 
         pixels = torch.randn(args.batch_size, T, 3, args.img_size, args.img_size, device=device)
         actions = torch.randn(args.batch_size, T, args.action_dim, device=device)
 
         def train_step() -> None:
-            with _autocast_ctx(device, dtype, args.amp != "none"):
+            with autocast_context(device, dtype, enabled=args.amp != "none"):
                 if args.mode == "hjepa":
                     encoded = model.encode_hierarchical(pixels, actions, rollout_steps=1)
                     loss, _ = hjepa_level_losses(model, encoded, reg_fns=regs, reg_weights={1: 0.09, 2: 0.09})

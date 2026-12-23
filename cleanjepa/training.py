@@ -524,11 +524,34 @@ def resolve_amp(amp: str, device: torch.device) -> tuple[bool, torch.dtype, bool
     raise ValueError(f"Unsupported --amp {amp!r}; expected one of 'none', 'bf16', 'fp16', 'fp8'.")
 
 
-def autocast_context(device: torch.device, amp: str) -> AbstractContextManager[Any]:
-    """Return a PyTorch 2.1+ compatible autocast context for CPU/CUDA/MPS evaluation."""
+def make_grad_scaler(enabled: bool) -> Any | None:
+    """Return a CUDA `GradScaler` compatible with PyTorch 2.1+, or `None` when disabled."""
+    if not enabled:
+        return None
+    if hasattr(torch.amp, "GradScaler"):
+        return torch.amp.GradScaler("cuda")
+    return torch.cuda.amp.GradScaler()
+
+
+def autocast_context(
+    device: torch.device,
+    amp: str | torch.dtype,
+    *,
+    enabled: bool = True,
+) -> AbstractContextManager[Any]:
+    """Return a PyTorch 2.1+ compatible autocast context for CPU/CUDA/MPS.
+
+    Accepts either an AMP mode string (`"none"`, `"bf16"`, `"fp16"`, `"fp8"`) or a resolved
+    `torch.dtype` paired with `enabled` (from `resolve_amp`). Returning `nullcontext()` when
+    disabled avoids `torch.autocast(device_type="mps", enabled=False)` failing on PyTorch 2.1-2.3.
+    """
+    if isinstance(amp, torch.dtype):
+        if not enabled:
+            return nullcontext()
+        return torch.autocast(device_type=device.type, dtype=amp, enabled=True)
     if amp not in ("none", "bf16", "fp16", "fp8"):
         raise ValueError(f"Unknown amp={amp!r}; expected one of ('none', 'bf16', 'fp16', 'fp8')")
-    if amp == "none" or device.type not in ("cuda", "cpu"):
+    if not enabled or amp == "none" or device.type not in ("cuda", "cpu"):
         return nullcontext()
     # PyTorch 2.1 only allows bfloat16 for CPU autocast.
     amp_dtype = torch.float16 if (amp == "fp16" and device.type == "cuda") else torch.bfloat16

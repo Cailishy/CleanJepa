@@ -44,6 +44,15 @@ _GIT_COMMIT = _git("rev-parse", "HEAD") if _OWN_CHECKOUT else None
 _GIT_STATUS = _git("status", "--porcelain", "--untracked-files=no") if _OWN_CHECKOUT else None
 
 
+def _cuda_available() -> bool:
+    """Whether CUDA is available with at least one visible device.
+
+    On Windows, setting `CUDA_VISIBLE_DEVICES=""` in Python can leave `torch.cuda.is_available()`
+    True while `torch.cuda.device_count()` is 0, causing `cudnn.version()` to raise `ValueError`.
+    """
+    return torch.cuda.is_available() and torch.cuda.device_count() > 0
+
+
 def _device_name(device: torch.device | None) -> str:
     """The hardware a run used: the CUDA device name, "mps", or the CPU name.
 
@@ -51,7 +60,7 @@ def _device_name(device: torch.device | None) -> str:
     """
     cpu = platform.processor() or platform.machine()
     if device is None:
-        return torch.cuda.get_device_name() if torch.cuda.is_available() else cpu
+        return torch.cuda.get_device_name() if _cuda_available() else cpu
     if device.type == "cuda":
         return torch.cuda.get_device_name(device)
     return "mps" if device.type == "mps" else cpu
@@ -68,7 +77,7 @@ def run_metadata(device: torch.device | None = None) -> dict[str, object]:
     the commit, so the commit alone does not reproduce the run. Both git fields are None outside a
     git checkout (e.g. a pip install).
     """
-    cuda = torch.cuda.is_available()
+    cuda = _cuda_available()
     return {
         "time_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "argv": list(sys.argv),

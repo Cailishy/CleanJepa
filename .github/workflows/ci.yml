@@ -182,25 +182,27 @@ jobs:
               raise SystemExit("MPS gate requires executed tests with zero skips/failures/errors")
           PY
 
-  # Keep the required "test" check name, gated on Linux and, when selected, macOS/MPS results.
-  # Hosted macOS arm64 runners can queue out and be cancelled before acquisition; emit a warning on
-  # cancellation so runner capacity timeouts do not falsely block merges, while actual MPS failures
-  # (including zero-skip JUnit enforcement) still fail this required check.
+  # Keep the required "test" check name, gated on Linux, minimum versions, and (when selected)
+  # macOS/MPS results. Hosted macOS arm64 runners can queue out and be cancelled before
+  # acquisition; emit a warning on cancellation so runner capacity timeouts do not falsely block
+  # merges, while actual MPS failures (including zero-skip JUnit enforcement) still fail this
+  # required check.
   test:
     if: always()
-    needs: [test-linux, mps-changes, test-mps]
+    needs: [test-linux, test-min-versions, mps-changes, test-mps]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require Linux and selected MPS test jobs
+      - name: Require Linux, min-versions, and selected MPS test jobs
         env:
           LINUX_RESULT: ${{ needs.test-linux.result }}
+          MIN_VERSIONS_RESULT: ${{ needs.test-min-versions.result }}
           CHANGES_RESULT: ${{ needs.mps-changes.result }}
           MPS_CHANGED: ${{ needs.mps-changes.outputs.mps }}
           MPS_RESULT: ${{ needs.test-mps.result }}
         run: |
-          if [ "$LINUX_RESULT" != "success" ] || [ "$CHANGES_RESULT" != "success" ]; then
-            echo "Required jobs did not pass: linux=$LINUX_RESULT changes=$CHANGES_RESULT" >&2
+          if [ "$LINUX_RESULT" != "success" ] || [ "$MIN_VERSIONS_RESULT" != "success" ] || [ "$CHANGES_RESULT" != "success" ]; then
+            echo "Required jobs did not pass: linux=$LINUX_RESULT min_versions=$MIN_VERSIONS_RESULT changes=$CHANGES_RESULT" >&2
             exit 1
           fi
           if [ "$MPS_CHANGED" = "true" ]; then

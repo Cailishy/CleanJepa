@@ -27,11 +27,23 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           python - <<'PY'
+          import ast
           import os
           import tomllib
           from pathlib import Path
 
           version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          tree = ast.parse(Path("cleanjepa/__init__.py").read_text())
+          init_version = None
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id == "__version__":
+                          init_version = ast.literal_eval(node.value)
+          if init_version != version:
+              raise SystemExit(
+                  f"Version mismatch: pyproject.toml has {version!r}, cleanjepa/__init__.py has {init_version!r}"
+              )
           expected = f"v{version}"
           actual = os.environ["RELEASE_TAG"]
           if actual != expected:

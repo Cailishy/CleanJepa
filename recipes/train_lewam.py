@@ -79,6 +79,7 @@ from cleanjepa.checkpoint import check_format, save_world_model
 from cleanjepa.data import episode_groups, resolve_data, split_episodes
 from cleanjepa.training import (
     append_jsonl,
+    autocast_context,
     export_pretrained_bundle,
     prepare_save_dir,
     resolve_amp,
@@ -363,7 +364,7 @@ def validate(
         for i, batch in enumerate(loader):
             if i >= args.val_batches:
                 break
-            with torch.amp.autocast(device_type=device.type, dtype=amp[1], enabled=amp[0]):
+            with autocast_context(device, amp[1], enabled=amp[0]):
                 _, terms = batch_loss(model, reg_fn, batch, args, device, train=False)
             size = batch["action"].shape[0]
             for k, v in terms.items():
@@ -472,7 +473,7 @@ def main(argv: list[str] | None = None) -> None:
         model.train()
         t0, lr_used = time.time(), scheduler.get_last_lr()[0]
         for step, batch in enumerate(loader, start=1):
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            with autocast_context(device, amp_dtype, enabled=use_amp):
                 loss, terms = batch_loss(model, reg_fn, batch, args, device, train=True)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()

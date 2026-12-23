@@ -19,8 +19,10 @@ import pytest
 import torch
 
 # Hidden before CUDA initializes, and inherited by recipes the tests start as subprocesses.
+# Use "-1" rather than "": on Windows, assigning "" removes the variable from the Win32/C
+# environment while leaving it empty in os.environ, so CUDA Runtime still reports a GPU.
 if os.environ.get("CLEANJEPA_TEST_CUDA") != "1":
-    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 
 
 @pytest.fixture(autouse=True)

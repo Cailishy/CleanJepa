@@ -3,6 +3,7 @@
 import ast
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -111,6 +112,7 @@ def test_run_metadata_records_the_device_the_run_used(monkeypatch):
     from cleanjepa import provenance
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "Fake GPU")
     monkeypatch.setattr(torch.backends.cudnn, "version", lambda: None)  # The real one needs a visible GPU.
     monkeypatch.setattr(provenance.platform, "processor", lambda: "Fake CPU")
@@ -123,6 +125,30 @@ def test_run_metadata_records_the_device_the_run_used(monkeypatch):
     from cleanjepa.results import make_result
 
     assert make_result("k", {}, {}, device=torch.device("mps"))["provenance"]["device"] == "mps"
+
+
+def test_run_metadata_handles_cuda_available_with_zero_devices(monkeypatch):
+    from cleanjepa import provenance
+
+    def fail(*args, **kwargs):
+        raise AssertionError("CUDA device query should not run when device_count() == 0")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_name", fail)
+    monkeypatch.setattr(torch.backends.cudnn, "version", fail)
+    monkeypatch.setattr(provenance.platform, "processor", lambda: "Fake CPU")
+    meta = provenance.run_metadata()
+    assert meta["cuda"] is None
+    assert meta["cudnn"] is None
+    assert meta["device"] == "Fake CPU"
+
+
+def test_package_version_matches_pyproject():
+    pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.MULTILINE)
+    assert match is not None
+    assert cleanjepa.__version__ == match.group(1)
 
 
 def test_provenance_and_dataset_fingerprint(tmp_path):
@@ -355,7 +381,7 @@ def test_pick_device_prefers_cuda_then_mps_then_cpu(monkeypatch):
 def test_suite_is_pinned_to_the_cpu():
     # conftest.py: recipes under test pick "auto" devices, and their known answers assume the CPU.
     assert pick_device("auto") == torch.device("cpu")
-    assert os.environ["CUDA_VISIBLE_DEVICES"] == ""
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "-1"
 
 
 def test_pick_device_refuses_an_unavailable_backend(monkeypatch):

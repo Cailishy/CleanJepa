@@ -116,6 +116,7 @@ from cleanjepa.optim import (
 from cleanjepa.training import (
     PRETRAIN_RESUME_FREE_KEYS,
     append_jsonl,
+    autocast_context,
     call_regularizer,
     compute_wd,
     dataset_fingerprint,
@@ -123,6 +124,7 @@ from cleanjepa.training import (
     full_optimizer_state_dict,
     full_state_dict,
     load_optimizer_state_dict,
+    make_grad_scaler,
     make_lr_schedule,
     prepare_save_dir,
     prune_checkpoints,
@@ -341,13 +343,13 @@ def masked_forward_loss(
     if ema is not None:
         with (
             torch.no_grad(),
-            torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp),
+            autocast_context(device, amp_dtype, enabled=use_amp),
         ):
             h = ema(pixels, return_tokens="patches")  # (B, N, D)
             h_norm = F.layer_norm(h.float(), (h.size(-1),))
             gather_idx = tgt_flat_idx.unsqueeze(-1).expand(-1, -1, h_norm.size(-1))
             tgt = torch.gather(h_norm, 1, gather_idx)
-        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+        with autocast_context(device, amp_dtype, enabled=use_amp):
             ctx = enc_run(pixels, mask_indices=ctx_idx, return_tokens="patches")
             if tgt_idx_3d is not None:
                 pred = pred_run(ctx, ctx_idx, tgt_idx_3d).reshape(batch_size, -1, h_norm.size(-1))
@@ -358,7 +360,7 @@ def masked_forward_loss(
         loss = pred_loss
         diag_emb = h.detach().float().mean(dim=1)  # (B, D)
     else:
-        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+        with autocast_context(device, amp_dtype, enabled=use_amp):
             h = enc_run(pixels, return_tokens="patches")  # (B, N, D)
             h_norm = F.layer_norm(h.float(), (h.size(-1),))
             gather_idx = tgt_flat_idx.unsqueeze(-1).expand(-1, -1, h_norm.size(-1))
@@ -402,7 +404,7 @@ def multiview_forward_loss(
     global_views, local_views = masker(raw_images, generator=mask_gen)
     num_global = len(global_views)
 
-    with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+    with autocast_context(device, amp_dtype, enabled=use_amp):
         feats_views, z_views = encode_multiview(
             enc_run, proj_run, global_views, local_views, img_size=img_size, use_cls=use_cls
         )
@@ -709,7 +711,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             trainable_modules.append(projector)
         optimizer = build_optimizer(trainable_modules, cfg.optim, device=device)
         trainable_params = [p for group in optimizer.param_groups for p in group["params"]]
-        scaler = torch.amp.GradScaler("cuda") if use_scaler else None
+        scaler = make_grad_scaler(use_scaler)
 
         if resume_ckpt is not None:
             load_optimizer_state_dict(optimizer, resume_ckpt["optimizer"])

@@ -78,7 +78,9 @@ from cleanjepa import build_encoder as build_registered_encoder
 from cleanjepa.data import HDF5TrajectoryDataset, episode_groups, resolve_data, split_episodes
 from cleanjepa.training import (
     append_jsonl,
+    autocast_context,
     export_pretrained_bundle,
+    make_grad_scaler,
     prepare_save_dir,
     resolve_amp,
     resume_mismatches,
@@ -320,7 +322,7 @@ def validate(model: VJEPA2ACWorldModel, loader: DataLoader, args: argparse.Names
                 break
             pixels = prepare_pixels(batch["pixels"].to(device), args)
             actions = batch["action"].to(device)
-            with torch.amp.autocast(device_type=device.type, dtype=amp[1], enabled=amp[0]):
+            with autocast_context(device, amp[1], enabled=amp[0]):
                 h = model.encode_pixels(pixels)
                 tf, ar = ac_losses(model, h, actions, args.auto_steps, args.loss_exp)
             copy = (h[:, :-1].float() - h[:, 1:].float()).abs().pow(args.loss_exp).mean() / args.loss_exp
@@ -447,7 +449,7 @@ def main(argv: list[str] | None = None) -> None:
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, wsd_lambda(
         total_steps, int(args.warmup_frac * total_steps), int(args.anneal_frac * total_steps),
         args.start_lr / args.lr, args.final_lr / args.lr))  # fmt: skip
-    scaler = torch.amp.GradScaler("cuda") if use_scaler else None
+    scaler = make_grad_scaler(use_scaler)
 
     start_epoch, global_step = 1, 0
     if args.resume:
@@ -492,7 +494,7 @@ def main(argv: list[str] | None = None) -> None:
         for batch_idx, batch in enumerate(loader, start=1):
             pixels = prepare_pixels(batch["pixels"].to(device, non_blocking=True), args)
             actions = batch["action"].to(device, non_blocking=True)
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            with autocast_context(device, amp_dtype, enabled=use_amp):
                 h = model.encode_pixels(pixels)  # (B, T, N, D), no gradient: the encoder is frozen.
                 tf_loss, ar_loss = ac_losses(model, h, actions, args.auto_steps, args.loss_exp)
                 loss = tf_loss + ar_loss

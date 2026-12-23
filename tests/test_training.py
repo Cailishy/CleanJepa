@@ -9,6 +9,8 @@ import torch
 from cleanjepa.training import (
     NOT_RECORDED,
     append_jsonl,
+    autocast_context,
+    make_grad_scaler,
     prepare_save_dir,
     prune_checkpoints,
     resolve_amp,
@@ -423,3 +425,33 @@ def test_validate_parser_choices_and_world_model_resume():
     assert unwrap_model(_Wrap(_Wrap(inner))) is inner
     cycle = _CycleProxy()
     assert unwrap_model(cycle) is cycle
+
+
+def test_make_grad_scaler_and_autocast_context_compat(monkeypatch):
+    assert make_grad_scaler(False) is None
+
+    monkeypatch.setattr(torch.amp, "GradScaler", lambda device: ("amp", device), raising=False)
+    assert make_grad_scaler(True) == ("amp", "cuda")
+
+    # Simulate PyTorch 2.1/2.2 where torch.amp.GradScaler does not exist yet.
+    monkeypatch.delattr(torch.amp, "GradScaler", raising=False)
+    monkeypatch.setattr(torch.cuda.amp, "GradScaler", lambda: ("cuda.amp", None))
+    assert make_grad_scaler(True) == ("cuda.amp", None)
+
+    # Enabled CPU bf16 autocast casts eligible matmuls for both string mode and resolved dtype.
+    x = torch.ones(2, 2)
+    with autocast_context(torch.device("cpu"), "bf16"):
+        assert torch.nn.functional.linear(x, x).dtype == torch.bfloat16
+    with autocast_context(torch.device("cpu"), torch.bfloat16, enabled=True):
+        assert torch.nn.functional.linear(x, x).dtype == torch.bfloat16
+    assert torch.nn.functional.linear(x, x).dtype == torch.float32
+
+    # Disabled autocast must not invoke torch.autocast (PyTorch 2.1-2.3 rejects device_type="mps").
+    def fail_autocast(*args, **kwargs):
+        raise AssertionError("torch.autocast should not be called when disabled")
+
+    monkeypatch.setattr(torch, "autocast", fail_autocast)
+    with autocast_context(torch.device("mps"), torch.bfloat16, enabled=False):
+        pass
+    with autocast_context(torch.device("mps"), "none"):
+        pass

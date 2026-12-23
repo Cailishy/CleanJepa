@@ -75,6 +75,7 @@ from cleanjepa.configs import load_config_mapping
 from cleanjepa.data import HDF5TrajectoryDataset, episode_groups, resolve_data, split_episodes
 from cleanjepa.training import (
     append_jsonl,
+    autocast_context,
     export_pretrained_bundle,
     prepare_save_dir,
     prune_checkpoints,
@@ -332,7 +333,7 @@ def validate(
             if pixels.dtype == torch.uint8:
                 pixels = gpu_normalize_pixels(pixels, img_size=img_size)
             actions = batch["action"].to(device, non_blocking=True)
-            with torch.amp.autocast(device_type=device.type, dtype=amp[1], enabled=amp[0]):
+            with autocast_context(device, amp[1], enabled=amp[0]):
                 encoded = model.encode_hierarchical(
                     pixels, actions, rollout_steps=rollout_steps, sparse_level1_encode=False, crop_starts=fixed_crops
                 )
@@ -525,7 +526,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 actions = batch["action"].to(device, non_blocking=True)
 
                 optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                with autocast_context(device, amp_dtype, enabled=use_amp):
                     loss, stats = step_module(pixels, actions)
                 if not math.isfinite(float(loss.item())):
                     raise RuntimeError(f"Non-finite loss {loss.item()} at epoch {epoch}, step {global_step + 1}")
