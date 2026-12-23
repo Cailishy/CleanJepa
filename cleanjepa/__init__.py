@@ -43,6 +43,9 @@ from cleanjepa.configs import (
     to_dict,
 )
 
+# Cost analysis (CleanJepa 2.0)
+from cleanjepa.cost import StageSummary, StepProfiler, TransformerCost, estimate_transformer_cost
+
 # Data
 from cleanjepa.data import (
     FrozenFeatureDataset,
@@ -92,9 +95,11 @@ from cleanjepa.distributed import all_gather_with_grad, cleanup_distributed, ini
 # Evaluation
 from cleanjepa.evaluation import (
     effective_rank,
+    gradient_norms,
     latent_diagnostics,
     latent_geometry,
     noise_invariance,
+    prediction_residuals,
     rollout_drift,
     rollout_mse,
 )
@@ -305,6 +310,11 @@ __all__ = [
     "parse_config_cli",
     "save_config",
     "to_dict",
+    # Cost analysis (CleanJepa 2.0)
+    "StageSummary",
+    "StepProfiler",
+    "TransformerCost",
+    "estimate_transformer_cost",
     # Data
     "FrozenFeatureDataset",
     "HDF5TrajectoryDataset",
@@ -346,9 +356,11 @@ __all__ = [
     "init_distributed",
     # Evaluation
     "effective_rank",
+    "gradient_norms",
     "latent_diagnostics",
     "latent_geometry",
     "noise_invariance",
+    "prediction_residuals",
     "rollout_drift",
     "rollout_mse",
     # Hub & pretrained weights

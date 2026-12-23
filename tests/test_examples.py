@@ -251,3 +251,22 @@ def test_v2_express_three_reference_workloads() -> None:
     assert out["action"]["bidirectional_leak_detected"] is True
     assert out["action"]["branch_prefix_match"] is True
     assert out["action"]["branch_future_diverged"] is True
+
+
+def test_v2_understand_diagnostics_and_cost_sweep() -> None:
+    """CleanJepa 2.0 Milestone 2 separates collapse from healthy runs and scales monotonically with K."""
+    path = Path(__file__).resolve().parent.parent / "examples" / "v2_express" / "understand.py"
+    spec = importlib.util.spec_from_file_location("v2_understand", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    diag = mod.diagnose_collapse_vs_healthy(torch.device("cpu"), steps=25)
+    assert diag["collapsed"]["emb_std"] < diag["healthy"]["emb_std"] * 0.5
+    assert diag["healthy"]["eff_rank"] > 3.0
+    assert diag["healthy"]["r2"] > 0.3
+
+    sweep = mod.sweep_target_blocks_cost(torch.device("cpu"), blocks=(1, 2, 4), repeats=2)["sweep"]
+    mflops = [row["pred_forward_mflops"] for row in sweep]
+    assert mflops[0] < mflops[1] < mflops[2]
+    assert all(row["limiting_stage"] in {"encode", "predict", "loss", "backward", "step"} for row in sweep)

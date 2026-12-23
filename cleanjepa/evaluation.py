@@ -10,8 +10,11 @@ recipes.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import torch
 import torch.nn.functional as F
+from torch import nn
 
 from cleanjepa.models.jepa import JEPAWorldModel
 from cleanjepa.utils import eval_mode
@@ -226,4 +229,93 @@ def rollout_mse(
         f"rollout_mse_{k + 1}": per_step[k] for k in range(per_step.size(0))
     }
     out["rollout_mse_mean"] = per_step.mean()
+    return out
+
+
+@torch.no_grad()
+def prediction_residuals(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    group_dim: int = 1,
+    eps: float = 1e-8,
+) -> dict[str, torch.Tensor]:
+    """Per-group raw and variance-normalized prediction residuals in FP32.
+
+    Raw MSE drops toward zero when target representations collapse to a constant, making collapse
+    look like convergence. Dividing by the target's cross-batch variance per group (`nmse`) exposes
+    whether the predictor actually explains target variation (`nmse < 1`, `r2 > 0`) or only matches
+    a collapsing mean (`nmse >= 1` or tiny `target_var`).
+
+    Args:
+        pred: Predicted representations, at least 3D `(B, G, ..., D)` where `group_dim` indexes
+            target blocks `K`, views `V`, or rollout horizon steps `T`.
+        target: Target representations with the same shape as `pred`.
+        group_dim: Axis indexing target groups or horizon steps (default `1`, must not be `0`).
+        eps: Numerical floor for target variance division.
+
+    Returns:
+        Detached FP32 tensors:
+            - `mse_by_group`: `(G,)` raw MSE per group.
+            - `target_var_by_group`: `(G,)` mean per-feature target variance across batch per group.
+            - `nmse_by_group`: `(G,)` variance-normalized MSE (`mse / max(target_var, eps)`).
+            - `mse_mean`: scalar mean raw MSE.
+            - `nmse_mean`: scalar mean variance-normalized MSE.
+            - `r2_mean`: scalar `1 - nmse_mean` (1.0 = exact prediction, <= 0.0 = no better than mean).
+    """
+    if pred.shape != target.shape:
+        raise ValueError(f"pred and target shapes differ: {tuple(pred.shape)} vs {tuple(target.shape)}.")
+    if pred.ndim < 3:
+        raise ValueError(f"Expected at least 3D tensors (B, G, ..., D), got shape {tuple(pred.shape)}.")
+    dim = group_dim if group_dim >= 0 else pred.ndim + group_dim
+    if dim <= 0 or dim >= pred.ndim - 1:
+        raise ValueError(f"group_dim={group_dim} must select a group axis in [1, {pred.ndim - 2}].")
+
+    p = pred.detach().float().movedim(dim, 1)  # (B, G, ..., D)
+    t = target.detach().float().movedim(dim, 1)  # (B, G, ..., D)
+    reduce_dims = (0,) + tuple(range(2, p.ndim))
+    mse_by_group = (p - t).square().mean(dim=reduce_dims)  # (G,)
+
+    # Measure variance across batch (and any spatial/token axes) per feature, then average over D.
+    t_centered = t - t.mean(dim=0, keepdim=True)
+    target_var_by_group = t_centered.square().mean(dim=reduce_dims)  # (G,)
+    nmse_by_group = mse_by_group / target_var_by_group.clamp_min(eps)
+    nmse_mean = nmse_by_group.mean()
+    return {
+        "mse_by_group": mse_by_group,
+        "target_var_by_group": target_var_by_group,
+        "nmse_by_group": nmse_by_group,
+        "mse_mean": mse_by_group.mean(),
+        "nmse_mean": nmse_mean,
+        "r2_mean": 1.0 - nmse_mean,
+    }
+
+
+@torch.no_grad()
+def gradient_norms(modules: Mapping[str, nn.Module]) -> dict[str, float]:
+    """Compute exact FP32 L2 gradient norms per named module and across all unique parameters.
+
+    Args:
+        modules: Mapping from component name (e.g. `"encoder"`, `"predictor"`) to `nn.Module`.
+
+    Returns:
+        Dictionary with one float L2 norm per module plus `"total"` (deduplicated across shared
+        parameters). Modules with no gradients report `0.0`.
+    """
+    out: dict[str, float] = {}
+    all_seen: dict[int, torch.Tensor] = {}
+    for name, module in modules.items():
+        sq_sum = 0.0
+        seen: set[int] = set()
+        for param in module.parameters():
+            pid = id(param)
+            if pid in seen or param.grad is None:
+                continue
+            seen.add(pid)
+            g = param.grad.detach().float()
+            sq_sum += float(g.square().sum().item())
+            all_seen.setdefault(pid, g)
+        out[name] = sq_sum**0.5
+    total_sq = sum(float(g.square().sum().item()) for g in all_seen.values())
+    out["total"] = total_sq**0.5
     return out
