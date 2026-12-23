@@ -301,7 +301,9 @@ def test_frozen_eyes_frame_cache_shares_overlapping_frame_rows(tmp_path):
     wrapped = FrozenFeatureDataset(dataset, cache, key)
     for index in (0, len(dataset) // 2, len(dataset) - 1):
         expected = model.frozen_encoder_readout(dataset[index]["pixels"].unsqueeze(0))[0]
-        torch.testing.assert_close(wrapped[index]["features"], expected, atol=1e-6, rtol=0)
+        # The cache encodes frames in batches and `expected` encodes one window, so the two
+        # matmuls can round differently; an absolute bound alone is too tight near 1.
+        torch.testing.assert_close(wrapped[index]["features"], expected, atol=1e-6, rtol=1e-5)
 
 
 def test_frozen_eyes_frame_cache_matches_online_training(monkeypatch, tmp_path):
@@ -606,7 +608,7 @@ def test_frozen_eyes_cache_atomic_rename_and_partial_cleanup(monkeypatch, tmp_pa
     assert list(cache.glob("*.tmp")) == []
     wrapped = FrozenFeatureDataset(dataset, cache, key)
     expected = model.frozen_encoder_readout(dataset[0]["pixels"].unsqueeze(0))[0]
-    torch.testing.assert_close(wrapped[0]["features"], expected, atol=1e-6, rtol=0)
+    torch.testing.assert_close(wrapped[0]["features"], expected, atol=1e-6, rtol=1e-5)
 
     # 4. A frame cache missing window_frames.npy is treated as partial and rebuilt cleanly.
     if layout == "frames":
@@ -618,7 +620,7 @@ def test_frozen_eyes_cache_atomic_rename_and_partial_cleanup(monkeypatch, tmp_pa
         assert (cache / "window_frames.npy").is_file()
         assert list(cache.glob("*.tmp")) == []
         rebuilt = FrozenFeatureDataset(dataset, cache, key)
-        torch.testing.assert_close(rebuilt[0]["features"], expected, atol=1e-6, rtol=0)
+        torch.testing.assert_close(rebuilt[0]["features"], expected, atol=1e-6, rtol=1e-5)
 
 
 def test_encoder_weights_digest_handles_bfloat16():
