@@ -1,300 +1,204 @@
-# AGENTS.md — CleanJepa
+# AGENTS.md — CleanJepa 2.0
 
-Instructions for coding agents working on this repository. Goals and the roadmap live in
-[ROADMAP.md](ROADMAP.md); human-facing docs live in [README.md](README.md) and
-[CONTRIBUTING.md](CONTRIBUTING.md). Do not add other documents (see "Documentation").
+CleanJepa provides PyTorch infrastructure for predictive representation learning. Users bring
+their own modules and training loop. They should be able to express a prediction, diagnose a
+training problem, and reduce execution cost independently. [ROADMAP.md](ROADMAP.md) defines the
+milestones. [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md) are the user guides.
 
-## Project overview
+**Keep v2 development on `v2/infra` until the maintainer decides to merge.** Check the current
+branch and working tree first. Preserve unrelated work.
 
-CleanJepa is a PyTorch research framework for **general representation JEPA** (image, video, and
-multimodal) and **action-conditioned latent world models**, pairing composable library building
-blocks with readable, explicit training and evaluation recipes.
+## How to design a change
 
-Current layout (evolved progressively per [ROADMAP.md](ROADMAP.md)):
+1. Identify the user problem and the smallest workload that exposes it. For a bug, reproduce
+   the failure. For an optimization, identify the expensive operation in a training trace.
+   A paper can supply a reference case. Supporting another paper alone is insufficient.
+2. State the invariant in concrete terms. For independent targets, changing block B's positions
+   must leave block A's predictions and their gradients with respect to context unchanged.
+3. Find the existing eager computation and its callers. Prefer removing work or correcting
+   the owning operation. Keep the reference readable and make the change in one place.
+4. Test the invariant and a control that would violate it. Recheck the original workload.
+   Explain the evidence and limits in the PR. Do not add a design document to the repository.
 
-```text
-cleanjepa/            # Library: clean PyTorch modeling core + lightweight universal infra
-  configs/            # Typed dataclass schemas, YAML/JSON I/O, CLI overrides
-  models/             # ViT, VideoViT, DINOv2, MultimodalJEPA, predictors, JEPAWorldModel, LeWAM
-  masking/            # Multi-block 2D/3D maskers and multi-view generators
-  optim/              # Muon/LARS optimizers, WSD/cosine/WD/EMA/loss-weight schedules
-  regularizers/       # SIGReg, RDMReg, VICReg, VISReg, SVReg, SADL, DSReg rotation head, EMA target encoder
-  systems/            # Activation checkpointing, FSDP2 wrapper, optional Triton kernels (SIGReg, RDMReg,
-                      # 3D RoPE) and Metal kernels (SIGReg, RDMReg, VISReg)
-  planners/           # CEM, MPPI, gradient planner, LeWAM planner, MPC policy, build_planner
-  data/               # Image, video, multimodal, and HDF5 datasets; --data resolution (local/Hub)
-  worlds/             # Planning worlds behind one interface (toy square, Grid9, swm adapter)
-  accel.py            # Fast math, determinism, compile, fused AdamW, GPU pixel normalization
-  checkpoint.py       # Legacy v1 world-model checkpoints: build_world_model, load_world_model
-  hub/                # cleanjepa/v2 safetensors Hub format (bundle.py) and official Meta loaders (official.py)
-  probes/             # Frozen feature/token/grid extraction, kNN, linear, attentive, and dense probes,
-                      # probe checkpoint loading
-  retrieval.py        # Multimodal retrieval (R@k, MedR) and zero-shot classification evaluation
-  disentangle.py      # Post-hoc rotations of a frozen representation (DSReg, SplitJEPA), recovery scores
-  distributed.py      # DDP setup and the differentiable all-gather
-  evaluation.py       # Latent geometry, noise invariance, collapse diagnostics, rollout drift
-  provenance.py       # Run metadata, dataset fingerprints
-  results.py          # cleanjepa.result/v1 result files
-  training.py         # Plain training helpers: config/resume checks, EMA, run dirs, epoch seeds, AMP, DDP/FSDP2
-  utils.py            # eval_mode
-configs/              # Flat YAML presets for Image, Video, Multimodal, and World-Model JEPA recipes
-recipes/              # Explicit training, probing, retrieval, planning, and benchmarking scripts;
-                      # recipes import only public library names, never another recipe
-examples/             # One folder per showcase (e.g. microduck_ice/); not part of the library
-tests/                # One test file per area; shared fixtures in tests/helpers.py
-```
+## Architecture and ownership
 
-## Setup
+`PredictionRelation` describes one prediction. `PredictionGraph` groups relations.
+Keep three decisions separate. Module paths in this table are relative to `cleanjepa/`.
+
+| Decision | Owner | Invariant |
+|---|---|---|
+| Information flow | Views, indices, conditions, and visibility in `relations.py` and `masking/` | Each prediction can depend only on the observations and positions allowed by its task. |
+| Learning | Explicit loss, statistical axes, gradient paths, optimizer and target updates in the recipe | The same signal reaches the same parameters and state at the same step. |
+| Execution | Tensor operations in `models/`, `regularizers/`, `planners/`, and `systems/` | Looping, batching, packing, and reuse preserve both contracts above. |
+
+- **One source of truth.** When a workload declares a relation, use its indices, condition,
+  visibility, and target gradient rule at the point of computation. Derive masks, checks, and
+  cost inputs from the same values. Do not restate them as independent flags or constants.
+  For instance, pass `visibility=rel.visibility` to `visibility_attention_mask` and use
+  `target.detach() if rel.stop_gradient_target else target` when constructing the loss.
+  Remove metadata that no computation or check consumes.
+- **Keep adoption incremental.** Accept ordinary tensors and PyTorch modules. Users can call
+  a visibility check, diagnostic, or optimized operation without constructing a graph.
+  Do not build a graph interpreter, tensor hierarchy, mandatory base class, or trainer.
+- **Keep measurements independent.** `evaluation.py` owns representation and gradient metrics.
+  `cost.py` owns stage timing and cost estimates. Diagnostics must leave the training state
+  intact. Run probes that perform backward or mutate buffers on isolated state. Keep
+  `check_visibility` and `check_step_equivalence` out of the timed training path.
+- **Keep the loop visible.** Recipes own data iteration, loss composition, backward, optimizer
+  and EMA order, and logging. Reuse `training.py`, `accel.py`, `distributed.py`, and
+  `planners/_common.py` for shared computations. Recompute teacher targets from the current
+  teacher and batch each step. Only cache deterministic targets when teacher state and inputs
+  stay fixed.
+- **Keep dependencies one-way.** Recipes and examples use public library APIs. Recipes never
+  import other recipes or examples. The library imports neither. Modeling modules can use
+  config schemas but never depend on training or data loading. Tests may import all three.
+- **Keep examples small.** Use `examples/v2_express/` to demonstrate masked prediction,
+  multi-view learning, and action-conditioned prediction with user modules. Keep each showcase
+  in its own folder. List example-only dependencies in its docstring and keep them out of
+  `pyproject.toml`. Examples are exempt from the recipe contract and stay out of CI smoke runs.
+  Test their simulator-free behavior in `tests/test_examples.py`.
+
+## Simplicity rules
+
+- Every addition needs a real consumer in this change. A re-export, a test, or a printed count
+  alone does not justify an API. Put test-only helpers in `tests/helpers.py`. Keep the eager
+  reference for correctness and backend support. Remove obsolete parallel implementations.
+- Keep one-use logic local unless it isolates a computation worth testing. At the second use,
+  extract the common calculation into a plain function and add a known-answer test. Keep
+  workload-specific choices at the call sites. Require two workloads for a new core abstraction.
+- Add an argument when callers need distinct values. Add a registry only for multiple entries.
+  Avoid speculative hooks, pass-through `**kwargs`, mode flags selecting recipes, and factories
+  with one implementation. Use a class for owned state or a meaningful data contract. If a
+  helper branches on the caller's name, move the differing choices back to the callers.
+- Change both ends of an internal interface together. Delete adapters that only rename, reshape,
+  re-key, or forward arguments. Keep one representation for a batch, config, or checkpoint.
+  Flat typed dataclasses own defaults. YAML presets and CLI overrides specify changes only.
+  Keep shared formulas, choices, and key names in one place.
+- Translate external formats once. Official weights belong in `hub/official.py`, legacy
+  checkpoints in `checkpoint.py`, datasets in `data/`, and simulators in `worlds/`. Use only
+  `WM_LEGACY_FIELDS` in `configs/wm.py` for legacy world-model field names. Keep dataset
+  generation separate. Preserve supported `cleanjepa/v2` bundles and official weights. Delete
+  superseded flags, aliases, code, tests, and mentions together.
+- Reuse mature libraries for config and file I/O, codecs, transforms, tokenizers, and logging.
+  Keep core dependencies lightweight. Put heavy dependencies in optional extras and import
+  them at the point of use. Keep the modeling math in plain PyTorch. Reuse existing encoders,
+  predictors, world models, planners, and checkpoint formats when adding a method.
+- Keep diffs focused. A refactor preserves behavior. A fix avoids unrelated cleanup. Split by
+  responsibility before a module grows beyond roughly 800 lines.
+
+## Validate once and trust internal contracts
+
+**Default to the direct computation.** For each proposed guard, name the reachable input, who
+owns it, and what would go wrong without the guard. Delete the guard if the caller already
+establishes the invariant or the underlying operation reports the same error clearly.
+
+| Situation | Required behavior |
+|---|---|
+| External config, file, checkpoint, or public API | Validate ambiguous or silently wrong inputs once at entry. Raise a specific error naming the offending field and value. |
+| Internal function receiving validated data | Use the agreed shape, dtype, device, and keys directly. Put invariants in tests. Avoid repeated checks in loops and GPU synchronization to inspect tensor values. |
+| Unsupported input | Fix the producer or reject the input at its boundary. Never guess axes, truncate, pad, move devices, or coerce a value merely to make the call succeed. |
+| Backend selection | Select a supported implementation before execution. Optional kernels keep an eager PyTorch fallback. Propagate unexpected failures, including OOM and kernel errors. |
+| Numerical edge case | Define the mathematical behavior and test it. Use an epsilon for a defined stabilization. Surface undefined metrics such as R² on constant targets explicitly. |
+
+Do not catch broad exceptions to retry, skip a batch, return a placeholder, or silently change
+precision or device. Avoid `hasattr` chains, defensive copies, redundant `None` checks, and
+version probes for guaranteed features. Import core dependencies directly. Catch a specific
+exception only where the caller can act on it or add essential context with `raise ... from exc`.
+
+For example, if a public function accepts several target layouts, resolve the layout there.
+The internal block operation receives `(B, K, M)` and unpacks `B, K, M = indices.shape`.
+Do not check the rank again, guess a missing axis, cast to `long`, or clamp bad indices.
+If a caller supplies invalid indices, correct that caller. Test the error at its boundary.
+
+## Python and tensor conventions
+
+- Use English in code, comments, docs, and commits. Support Python 3.10+ and PyTorch 2.1+.
+  Include `from __future__ import annotations` in every package module, including `__init__.py`.
+  Follow `pyproject.toml` and Ruff, with 100-column lines and sorted imports.
+- Type public signatures, including return values. Use concise Google-style docstrings with
+  input and output shapes. Explain non-obvious invariants at the relevant operation. Cite papers
+  in method modules and list differences from official implementations in recipe docstrings.
+- Use `B` batch, `T` time, `N` spatial tokens, `D` embedding, `K` blocks, `V` views, `S` planner
+  samples, and `A` action dimension. Show axes at nontrivial reshapes. Use explicit PyTorch
+  `.reshape`, `.permute`, and `.transpose` operations. State the reduction axes and which samples
+  share statistics. Pooling tokens or time into the batch can change the objective or leak
+  information.
+- Compute losses and regularizer statistics in FP32 under AMP. Regularizers use
+  `disable_autocast`. Pass `torch.bfloat16` when disabling CPU autocast for PyTorch 2.1.
+  Avoid per-parameter `.item()` calls in hot paths. Reduce on device before reporting.
+
+## Verification and performance
+
+Add or update a fast CPU test for every behavior change in the test file for its area.
+Prefer hand-computed answers and failure controls over shape-only assertions.
+
+| Change | Evidence required |
+|---|---|
+| Visibility or grouping | Perturb a forbidden block, view, future observation, or action. Check the protected output slice and its source gradient. Detect a deliberate leak. Exercise multiple layers and training-mode statistics. |
+| Learning or execution | Match initial state, inputs, RNG, and mode. Compare outputs, loss, gradient presence and values, then parameter, buffer, optimizer, and EMA updates. State tolerances per dtype. AdamW skips `grad=None` and can update a parameter with zero gradient. |
+| Diagnostics | Check a known answer, a degenerate case, and a healthy control. Compare constant and varying targets at similar raw error. Report target variance alongside normalized error. |
+| Cost model | Check a small formula by hand. Sweep one dimension at a time and state what stays fixed. Separate estimated FLOPs and activation bytes from measured time and peak allocation. |
+| Training recipe | Test end to end. Compare resumed and uninterrupted training. Check held-out metrics and latent health. |
+
+For reproducible recipes, seed each epoch from `(seed, epoch)`. Save the resolved config,
+provenance, and dataset fingerprint. Reject incompatible resumes and compile after loading.
+
+### Optimizing execution
+
+1. Establish the eager reference and the strongest applicable native baseline. For independent
+   branches, compare a loop, a folded batch `(B * K, L, D)`, and a packed shared prefix where
+   legal. Treat `batch_groups()` as a list of candidates. Matching shapes alone cannot establish
+   that a prefix can be shared.
+2. Establish from the dependencies and tests that prefix states agree at every reused layer.
+   Do not compare tensors at runtime to decide whether to share them. If context
+   tokens attend to their own targets, preventing that attention changes the task. Keep such
+   variants separate from equivalent speed comparisons. Invalidate caches on relevant input,
+   parameter, position, mask, or state changes.
+3. Prefer vectorization, SDPA, `maybe_compile`, AMP, fused AdamW, and activation checkpointing.
+   Use DDP or FSDP2 and differentiable gathering where required. A custom kernel needs a recipe
+   consumer, one self-contained file, a PyTorch fallback, a parity test, and a measured speedup
+   in `recipes/bench_speed.py`. Exclude build-time CUDA extensions and general serving systems.
+4. Warm up, alternate execution order, and synchronize measurements on the selected device.
+   Report latency distribution, peak memory, and shapes where the baseline wins. Distinguish a
+   forward/backward microbenchmark from a full training step. Recheck the original workload.
+   Claims of training efficiency require GPU-hours to a predefined held-out quality threshold,
+   including runs that missed it.
+
+## Checks before committing
 
 ```bash
-pip install -e ".[dev,wm]"     # dev: pytest, ruff; wm: h5py, hdf5plugin
+pip install -e ".[dev,wm]"
+pytest -q tests/test_relations.py tests/test_diagnostics_cost.py tests/test_examples.py
+ruff check .
+pytest -v
+git diff --check
 ```
 
-Core dependencies (`torch`, `safetensors`, `huggingface_hub`, `pyyaml`, `numpy`) install with
-`pip install -e .`. Optional extras: `vision` (`pillow`, `datasets`, `webdataset`), `video` (`av`),
-`multimodal` (`pillow`, `datasets`, `transformers`), `wm` (`h5py`, `hdf5plugin`), `kernels`
-(`triton`), `fp8` (`torchao`), `logging` (`wandb`), `dev` (`pytest`, `ruff`).
-
-## Commands
-
-```bash
-ruff check .                   # Lint (also run by CI)
-pytest -v                      # Full CPU test suite
-pytest tests/test_models.py    # One area
-git diff --check               # Whitespace check before committing
-python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy --epochs 1   # Recipe smoke run
-```
-
-CI (`.github/workflows/ci.yml`) runs lint, tests, and recipe smoke runs on Python 3.12 with the
-latest PyTorch (`test-linux`), and the tests on the minimum versions, Python 3.10 with PyTorch 2.1
-(`test-min-versions`). A macOS job (`test-mps`) runs the Metal kernel tests when a pull request
-touches them. The required `test` check gates on these jobs. CI has no CUDA GPU.
-
-## Architecture rules
-
-- **Lean code**: every line in a PR must be needed by the change it makes.
-  - **Everything added is used.** A new function, class, argument, CLI flag, config field, or YAML
-    key has a caller or reader in the same PR: a recipe, a public name exported from `__init__`, or
-    another library module. A test is not a caller: code that only its own test reaches is deleted
-    with the test, and a helper that only tests need lives in `tests/helpers.py`.
-  - **One source per fact.** A default value, a list of choices, a key name, or a formula is written
-    once and read everywhere else. Typed config dataclasses own the defaults: `argparse` flags do
-    not repeat them as `default=`, presets and YAML files state only what they change, and
-    docstrings do not restate values the code holds.
-  - **No speculative generality.** Add a parameter when a second caller needs a different value, a
-    registry when a second entry exists, and a base class never (modules are flat). No `**kwargs`
-    pass-through, mode switch, or hook added "for later".
-  - **No code for cases that cannot happen.** Do not guard features of the supported versions
-    (Python >= 3.10, PyTorch >= 2.1), wrap core dependencies in `try/except ImportError`, keep a
-    branch for a removed format, or catch an exception only to continue silently. Validate inputs
-    once at the boundary (CLI parsing, file loading, a public constructor) and raise a clear error;
-    internal functions trust their callers.
-  - **Replace, do not add beside.** When a module, recipe, flag, or code path supersedes an older
-    one, the same PR deletes the old one together with its tests, aliases, re-exports, config keys,
-    assets, and docstring mentions. No deprecated alias and no parallel path is kept.
-  - **Keep the diff the size of the change.** A bug fix does not reformat, rename, or refactor
-    around itself, and a refactor does not change behavior. Before adding a branch or an option,
-    check whether removing or simplifying existing code solves the problem.
-  - **Keep files compact and single-responsibility.** Split a module cleanly rather than letting it
-    grow past ~800–1,000 lines.
-- **Reuse boundaries**: what is shared, where it lives, and what stays explicit.
-  - **Look before writing.** Shared plain functions already exist for resume checks, EMA, run
-    directories, epoch seeding, AMP, and DDP/FSDP2 (`cleanjepa/training.py`), compilation and fast
-    math (`cleanjepa/accel.py`), planner context, rollout costs, and rollout compilation
-    (`cleanjepa/planners/_common.py`), bundles and official weights (`cleanjepa/hub/`), frozen
-    feature extraction (`cleanjepa/probes/`), and test fixtures (`tests/helpers.py`).
-  - **Extract at the second use.** Logic that a second recipe or module needs moves into the
-    library as one plain function with a known-answer test, in the PR that adds the second use.
-    Never copy it, and never import one recipe from another. A function with a single caller stays
-    inline unless it isolates a computation worth testing on its own.
-  - **Share computations, not loops.** A shared helper is stateless and maps inputs to outputs (a
-    schedule, a resume check, a metric, checkpoint I/O). The training loop, the loss composition,
-    and the logging order stay written out in each recipe even when two recipes look alike.
-  - **Split a helper when its callers diverge.** A shared function takes data, not a recipe name
-    or a `mode` flag that selects per-caller behavior. If two callers need different behavior,
-    they call two functions that share the common part.
-  - **Dependencies point one way.** `examples/` and `recipes/` import `cleanjepa/`, `tests/` import
-    all three, and the library imports none of them. Inside the library, `models/`, `masking/`,
-    `regularizers/`, `optim/`, and `planners/` import the config schemas but never `training.py`
-    or `data/`, so each building block can be used on its own.
-  - **New methods plug into the existing stack.** A method reuses CleanJepa encoders, predictors,
-    world models, planners, and the checkpoint formats; do not submit a standalone parallel stack
-    with its own encoder, checkpoint format, and multi-stage trainer.
-- **No glue code**: glue is code that only translates between two interfaces this repository
-  owns, such as a wrapper, an adapter, or a converter of names, shapes, or config formats.
-  - **Change the interface instead of adapting to it.** When a caller needs a different argument,
-    shape, or return value, change the callee's signature and update its callers in the same PR.
-    Do not put an adapter between two CleanJepa modules.
-  - **No pass-through layers.** Do not add a function whose body is one call with the same
-    arguments, a class that wraps a module to rename its methods, or a "manager" or "factory" with
-    one implementation behind it.
-  - **One representation end to end.** A config, a batch, or a checkpoint keeps one form from where
-    it is parsed or loaded to where it is used. Do not convert between dataclass, namespace, and
-    dict along the way, re-key a batch between the dataset and the model, or add a second mapping
-    table next to an existing one (for world models, `WM_LEGACY_FIELDS` is the only one).
-  - **Fix the cause where it is.** A recipe does not work around a library gap by reaching into
-    private attributes or probing types with `hasattr`/`isinstance` chains; add the missing
-    argument, attribute, or method to the library class, with a test.
-  - **Translation belongs at external boundaries only**, each in its one place: official checkpoint
-    key maps in `cleanjepa/hub/official.py`, legacy v1 checkpoints in `cleanjepa/checkpoint.py`,
-    external simulators in `cleanjepa/worlds/`, and dataset file formats in `cleanjepa/data/`.
-  - **Review test**: if deleting the new function or class and adjusting the signatures on either
-    side gives the same behavior, it was glue. Do that instead.
-- **Library (`cleanjepa/`)**:
-  - **Do not hand-roll solved libraries/utilities**: Only write custom code where CleanJepa adds
-    genuine JEPA, world-model, or systems value (architectures, masking, regularizers, planners,
-    fused Triton kernels, explicit recipes). Do **not** reinvent solved non-core utilities (YAML or
-    CLI/config parsers, safetensors/Hub I/O, image/video codecs & transforms, tokenizers, logging,
-    standard array/math helpers) when a small, mature, battle-tested package already exists.
-  - Pragmatic dependency policy:
-    - **Core package (`pip install cleanjepa`)**: stays lightweight and cross-platform (`torch`,
-      `safetensors`, `huggingface_hub`, `pyyaml`, `numpy`) so `from_pretrained`, safetensors
-      bundles, and YAML configs work out of the box on Linux, macOS, and Windows.
-    - **Readable modeling code, no black-box frameworks**: `models/`, `masking/`, `optim/`,
-      `regularizers/`, `planners/`, `probes/`, and `retrieval.py` stay readable, explicit
-      PyTorch — never introduce black-box training or config frameworks (no `Lightning`,
-      `MMEngine`, `Hydra`, or opaque `Trainer` wrappers).
-    - **Optional ecosystem extras**: mature ecosystem libraries (`torchvision`, `pillow`, `triton`,
-      `torchao`, `datasets`, `webdataset`, `av`, `transformers`, `h5py`, `hdf5plugin`, `wandb`,
-      etc.) are preferred over hand-written reimplementations; put heavy or modality-specific
-      packages in `pyproject.toml` optional extras (`[vision]`, `[video]`, `[multimodal]`, `[wm]`,
-      `[kernels]`, `[logging]`) behind lazy imports inside the module or function that needs them.
-      Optional CUDA/Triton kernels must keep an automatic pure-PyTorch fallback so CPU and macOS
-      development stays seamless.
-  - Prefer orthogonal, registry-driven primitives (`encoders`, `masking`, `predictors`,
-    `regularizers`/`objectives`, `planners`) over per-paper `if/elif` branching.
-  - Modules are flat and self-contained (no deep inheritance) and never import from `recipes/`.
-  - `worlds/` holds runtime environments (reset, step, render) for closed-loop evaluation, each wrapped
-    as a `PlanningWorld` that `recipes/eval_plan.py` evaluates with one loop; `data/`
-    only loads datasets. Neither generates datasets.
-  - Public classes and functions document tensor shapes and keep stable signatures, so they can be
-    reused on their own.
-- **Recipes (`recipes/`) and configs (`configs/`)**:
-  - Every recipe keeps an explicit PyTorch loop (`loss.backward()`, `optimizer.step()`). Shared
-    helpers are plain functions; never add a black-box Trainer class that hides the loop.
-  - Configuration should be flat and explicit: typed `dataclass` configs + YAML presets (`configs/`)
-    with CLI overrides are preferred for new recipes (avoid multi-level config inheritance and avoid
-    growing giant ad-hoc `argparse` blocks). Resolve defaults before training and save the resolved
-    config in the checkpoint.
-- **Training recipes follow the reproducibility contract (`recipes/train_wm.py` et al.)**:
-  - Seed every epoch from `(seed, epoch)` so resume is exact.
-  - Refuse a resume that changes the experiment (`check_resume`).
-  - Record provenance and the dataset fingerprint in checkpoints.
-  - Compile after loading a checkpoint.
-  - Log validation on held-out data/episodes and latent health metrics.
-- **Minimal legacy compatibility**: prefer one clean, direct code path over carrying heavy
-  backward-compatibility bridges, dual CLI/config translation layers, or growing `LEGACY_ARGS` shims. Break cleanly on a minor version bump rather than
-  accumulating permanent compatibility bloat; preserve compatibility only where it is cheap or
-  explicitly required for `cleanjepa/v2` bundles and official pretrained weights.
-- **Fidelity**: every method states its paper in the module docstring, and every recipe lists its
-  remaining differences from the official code in its docstring. Prioritize exact compatibility when
-  it enables loading official pretrained checkpoints (e.g. I-JEPA, V-JEPA, V-JEPA 2).
-
-- **Examples (`examples/`)**: each showcase lives in its own folder, `examples/<case>/`, and is a
-  single case study, not part of the library. An example may use external simulators and its own
-  scripts, and is exempt from the recipe contract, but:
-  - the library, recipes, and CI smoke runs never import from `examples/`;
-  - its dependencies are not added to `pyproject.toml`; the example's docstring lists them;
-  - reusable pieces (a model, regularizer, or planner) move into `cleanjepa/` with tests rather
-    than staying in an example;
-  - `tests/test_examples.py` keeps a CPU test of the parts that run without the simulator.
-
-## Performance implementation rules
-
-- Prefer PyTorch-native optimizations first:
-  - attention: `scaled_dot_product_attention`
-  - compilation and precision: `torch.compile` (via `maybe_compile`, avoiding mask-induced graph
-    breaks), BF16/FP8 AMP, fused AdamW (`make_adamw`), selective activation checkpointing
-  - scaling: DDP and FSDP2 (`fully_shard`), differentiable `all_gather_with_grad`
-  - hot paths: vectorized math (e.g. SIGReg and RDMReg statistics) and avoiding redundant work (e.g.
-    per-frame AdaLN)
-  - data: GPU-side preprocessing and augmentations (`gpu_normalize_pixels`)
-  - planning / rollout acceleration: compiled rollouts, CUDA graphs, and KV-cache reuse for
-    autoregressive predictors are welcome when tested against the reference path
-- A custom kernel (e.g. Triton, under an optional `[kernels]` extra) is allowed with all of the
-  following:
-  - one self-contained file
-  - an automatic pure-PyTorch fallback
-  - a test that checks numerical equivalence with that fallback
-  - a measured speedup from `recipes/bench_speed.py`, reported in the PR
-- Do not add general serving infrastructure (HTTP servers, request schedulers, multi-tenant paged
-  caches in the style of vLLM or SGLang), C++/CUDA extensions that need a build step, or kernels
-  that no recipe uses.
-
-## Code style
-
-- **Python**: `>= 3.10`, `from __future__ import annotations` in every package module (including
-  `__init__.py`).
-- **Lint**: `ruff` with `line-length = 100`; sorted imports (`I`), no unused imports (`F`), modern
-  syntax (`UP`).
-- **Type hints**: annotate every public signature (`torch.Tensor`, return types, `X | None`).
-- **Tensor shapes**:
-  - Document input and output shapes in docstrings and at key reshape/permute lines, with the
-    standard axes `B` (batch), `T` (time), `N` (spatial tokens), `D` (embedding), `K` (blocks),
-    `S` (planner samples), and `A` (action dim).
-  - Use explicit `.reshape` / `.permute` / `.transpose` (no `einops` in the library).
-- **Numerical safety**:
-  - Compute loss and regularizer statistics in FP32 under AMP. Regularizers disable autocast
-    internally (`disable_autocast`).
-  - Guard divisions and square roots with `eps` or `.clamp_min(...)`.
-- **PyTorch 2.1 compatibility**: when autocast is disabled, pass `torch.bfloat16` as its dtype;
-  PyTorch 2.1 rejects other CPU autocast dtypes even when disabled.
+- Run the relevant tests first, then the full CPU suite, lint, and whitespace checks. All must
+  pass before committing. Check documentation changes for working links and readable examples.
+- CI checks Linux and minimum versions, with conditional MPS coverage. CI has no CUDA GPU.
+  Use `CLEANJEPA_TEST_CUDA=1 pytest -k cuda` on CUDA for kernel and compiled rollout parity.
+  Before a release also smoke-test CUDA AMP and multi-GPU paths.
+- Inspect the diff. Remove any unused option, duplicated fact, speculative guard, or layer that
+  can disappear by changing its callers. Report what changed, what ran, and what remains unverified.
 
 ## Documentation
 
-- The repository keeps only these documents: `README.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`,
-  `AGENTS.md`, `CLAUDE.md`, `ROADMAP.md`, and `LICENSE`.
-- Do not add a `docs/` folder or other Markdown files: no experiment reports, results write-ups,
-  benchmark figures, design notes, or planning documents. Keep that material outside the repository.
-  GitHub configuration under `.github/` (issue and PR templates, `SECURITY.md`) is not affected.
-- Method details, differences from the official code, and usage belong in module and recipe
-  docstrings, where they stay next to the code they describe.
-- Keep the README short and focused on general representation JEPA and latent world models: what the
-  project is, quick start, the methods tables, a runnable library example, and repository layout.
-  Because `README.md` renders as the PyPI page, every external link and image must use an absolute
-  GitHub URL. Benchmark numbers and raw results belong outside the repository in `CleanJepa/results`
-  (see "Results and data").
-
-## Comments and docstrings
-
-- English for all code, docstrings, comments, docs, and commit messages.
-- Concise Google-style docstrings for every public class and function (`Args`, `Returns`, shapes).
-- Explain *why*, not *what*: comment non-obvious invariants and failure modes (e.g. why token SIGReg
-  must never pool `B * N`); skip comments that restate the code.
-- Cite papers by name in module docstrings (e.g. `LeJEPA / LeWM`, `I-JEPA`, `Rectified LpJEPA / LpWM`).
-- Describe what the code does, not how far it has been checked or how well it performed. Code,
-  docstrings, comments, and help strings never record verification status ("not yet verified",
-  "only tested on CPU"), experiment outcomes, benchmark numbers, run times, or project progress.
-  That material belongs in PRs and run records outside the repository (see "Results and data").
-
-## Testing instructions
-
-- Add or update tests for every change, in the file for its area:
-  - `test_configs.py`, `test_models.py`, `test_multimodal_models.py`, `test_masking.py`,
-    `test_optim.py`, `test_regularizers.py`, `test_systems.py`, `test_planners.py`, `test_hub.py`
-  - `test_data.py`, `test_vision_data.py`, `test_video_data.py`, `test_multimodal_data.py`
-  - `test_pretrain_image.py`, `test_pretrain_video.py`, `test_pretrain_multimodal.py`,
-    `test_eval_probe.py`, `test_eval_retrieval.py`
-  - `test_evaluation.py`, `test_train_wm.py`, `test_eval_wm.py`, `test_eval_latents.py`,
-    `test_masked_recipes.py`, `test_train_lewam.py`, `test_training.py`, `test_toy.py`,
-    `test_infra.py`
-  - `test_hjepa.py`, `test_playwm.py`, `test_frozen_eyes.py`, `test_rdmreg_fused.py`,
-    `test_eval_health.py`, `test_examples.py`
-- Prefer known-answer tests (closed forms, exact dynamics, hand-computed values) over shape and
-  finiteness checks. Bugs here have passed shape-only tests before.
-- Recipe changes need an end-to-end test, and exact resume where the recipe supports resume.
-- Tests must run on CPU in seconds. The suite pins itself to the CPU (`tests/conftest.py`); the
-  CUDA-only equivalence tests (Triton kernels, compiled rollouts) run on a CUDA machine with
-  `CLEANJEPA_TEST_CUDA=1 pytest -k cuda`. Run them, plus a short GPU smoke run of the other GPU-only
-  paths (CUDA AMP, multi-GPU), before a release, because CI cannot cover them.
-- Before committing: `ruff check .`, `pytest`, and `git diff --check` must pass.
+- Keep only `README.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `AGENTS.md`, `CLAUDE.md`,
+  `ROADMAP.md`, and `LICENSE`. GitHub configuration under `.github/` is exempt. Keep experiment
+  notes, reports, figures, logs, and plans outside the repository.
+- Keep the README short with the project purpose, quick start, methods, a runnable library
+  example, and layout. Use absolute GitHub URLs for external links and images on PyPI.
+- Keep implementation details and usage in docstrings. Leave verification status, benchmark
+  numbers, timings, and project progress out of code, comments, docstrings, and CLI help.
 
 ## Results and data
 
 - Never fabricate numbers or commit placeholder or mock results.
-- A reported number states its dataset, epochs, seeds used, evaluation protocol, and commit, using the
-  `cleanjepa.result/v1` format (`cleanjepa.results.make_result`). How many seeds to run is the user's
-  choice; `recipes/summarize_results.py` aggregates them when there are several.
+- Use `cleanjepa.results.make_result` for `cleanjepa.result/v1`. Include dataset, epochs, seeds,
+  protocol, commit, hardware, and software versions. When running a staged copy without Git,
+  record the source revision at submission. The user chooses the seed count. Aggregate multiple
+  seeds with `recipes/summarize_results.py`.
 - Raw results are archived outside the repository in the Hugging Face dataset `CleanJepa/results`,
   as `<world>/<date>/` with the result files, training logs, summary tables, and the command that
   produced them. Publishing there needs the maintainer's go-ahead.
@@ -303,65 +207,43 @@ touches them. The required `test` check gates on these jobs. CI has no CUDA GPU.
 
 ## Branches, commits, and pushes
 
-- `main` holds the library. Work that is not ready to merge (e.g. a new environment still being
-  designed) stays on its own branch until the maintainer decides to merge it.
-- **Conventional Commits** (imperative English, subject ≤ 72 chars):
-  - `feat(<scope>)` for a new module, regularizer, planner, or recipe
-  - `fix(<scope>)` for a bug or numerical fix
-  - `refactor(<scope>)` for restructuring without a behavior change
-  - `docs`, `test`, `ci`, and `chore` (packaging, `.gitignore`, metadata)
-- **Scopes**: `models`, `masking`, `reg`, `optim`, `systems`, `planners`, `data`, `eval`, `configs`, `recipes`, `tests`, `repo`.
-- **Pull requests**: merge with *Squash and merge* only (the repository allows no other method), so
-  each PR lands on `main` as one commit. Set the PR title to a Conventional Commits subject before
-  merging; it becomes the commit subject. Maintainer fixes to a contributor's PR are pushed to the
-  PR branch, not opened as a new PR, so the squash commit keeps the contributor's credit.
-- **Branch cleanup**: GitHub deletes a PR's branch when it merges. Delete the local branch and any
-  worktree for it too, and delete branches whose work was dropped, so `git branch -a` lists only
-  `main` and work in progress.
-- **Auto-push**: after every meaningful, verified update (tests pass, `git diff --check` is clean, no
-  scratch files staged), commit and `git push origin main`. The `main` branch requires the `test` CI
-  check, so check the CI result after pushing.
+- Check the staged diff for unrelated work and scratch files. Commit each meaningful verified
+  change and push its branch. Use `git push origin v2/infra` for v2 work. Only push `main` from
+  `main`. Check CI for the pushed commit. Pushes to `main` and PRs targeting `main` trigger
+  the required `test` check.
+- Use Conventional Commits with an imperative English subject of at most 72 characters.
+  Use `feat` for features, `fix` for corrections, `refactor` for behavior-preserving changes,
+  and `docs`, `test`, `ci`, or `chore` for their respective changes. Scopes are `models`,
+  `masking`, `reg`, `optim`, `systems`, `planners`, `data`, `eval`, `configs`, `recipes`, `tests`, `repo`.
+- Keep work in progress on its branch until the maintainer decides to merge. Push fixes for
+  contributor PRs to their branch to preserve credit. Set a Conventional Commits title and
+  use **Squash and merge** only. Remove the local worktree and branch after merge, and remove
+  dropped branches. GitHub deletes the merged remote branch.
 
-## Issues and releases
+## Issues and pull requests
 
-- **Issues**: planned work lives in GitHub issues.
-  - Each roadmap direction has one tracking issue, `Roadmap: <direction>`, whose checklist links its
-    task issues. Add every new task issue to that checklist.
-  - A task issue states its background, what to change, the files, "Done when" (a known-answer test
-    or a comparison with the official code), and its size.
-  - Labels: one direction, the modules it touches (`models`, `reg`, `planners`, `data`, `recipes`),
-    and a type (`bug`, `new method`, `fidelity gap`, `benchmark`). `good first issue` and
-    `help wanted` mark issues open to newcomers.
-- **Closing issues**: an issue is closed as soon as it is resolved.
-  - A PR that resolves an issue says `Closes #N` in its description, so merging it closes the issue
-    and ticks the tracking checklist. Check "Done when" is met before merging.
-  - Work that lands without `Closes #N`, or an issue that is resolved some other way or dropped, is
-    closed by hand with a comment linking the commit or giving the reason.
-  - Tracking issues stay open: the directions are iterated continuously.
-- **Contributor PRs**: a first-time contributor's CI waits for approval. Read the whole diff,
-  especially changes under `.github/`, before approving the run. Merge after CI passes and the
-  review is done, then thank the contributor on the PR.
-  - PRs do not need an issue first. Before merging, check whether the PR resolves an open issue: if
-    it does, the description says `Closes #N` and the issue's "Done when" is met; if it fully
-    resolves one without saying so, add `Closes #N`.
-- **Releases**: the agent carries out the whole release once the maintainer asks for one. The
-  maintainer's request is the go-ahead for every step below, including approving the `pypi`
-  environment. A release is finished only when both PyPI and the GitHub Release are published.
-  1. **Version**: bump the patch version for fixes only, and the minor version for new features
-     or for a clean break of a legacy code path (see "Minimal legacy compatibility").
-  2. **Release PR**: bump `version` in `pyproject.toml` and `__version__` in
-     `cleanjepa/__init__.py` in a `chore(repo): release vX.Y.Z` PR. `README.md` becomes the PyPI
-     page, so check it first: links and images use absolute GitHub URLs.
-  3. **Tag**: after the PR merges, tag the merge commit on `main`
-     (`git tag -a vX.Y.Z -m "CleanJepa X.Y.Z"`) and push the tag. `.github/workflows/release.yml`
-     reruns the CI tests, builds the wheel and sdist, runs `twine check`, and waits for the `pypi`
-     environment.
-  4. **PyPI**: approve the `pypi` deployment and wait for the publish job to succeed. PyPI uploads
-     with Trusted Publishing; the repository holds no token.
-  5. **GitHub Release**: `gh release create vX.Y.Z --verify-tag --generate-notes`. The notes are
-     built from the PR titles. They are the project's changelog, since the repository keeps no
-     changelog file.
-  6. **Check**: in a fresh environment (on Colab or in CI, not locally), `pip install
-     cleanjepa==X.Y.Z` must import and run the README library example.
-  - A published version cannot be replaced or reused. If a release is broken, yank it on PyPI and
-    publish a patch release.
+- Track each direction in a `Roadmap: <direction>` issue. Keep it open and link new tasks in
+  its checklist. Each task states the background, change, files, size, and a verifiable
+  completion criterion. Label the direction, affected modules, and type. Use `good first issue`
+  and `help wanted` for tasks open to newcomers.
+- PRs can start without an issue. Before merging, check open tasks and add `Closes #N` for
+  each one fully resolved. Verify its completion criterion. Close other resolved or dropped
+  tasks promptly with a comment linking the commit or explaining the decision.
+- Review the entire diff, especially `.github/`, before approving first-time contributor CI.
+  Merge after review and passing CI, then thank the contributor on the PR.
+
+## Releases
+
+A maintainer's release request authorizes the full process, including `pypi` environment
+approval. Finish both the PyPI publication and the GitHub Release.
+
+1. Bump the patch version for fixes only, the minor version for features or legacy removals.
+   Update `pyproject.toml` and `cleanjepa/__init__.py` in a `chore(repo): release vX.Y.Z` PR.
+   Check the README's absolute links and images before publishing.
+2. Tag the merged commit on `main` with `git tag -a vX.Y.Z -m "CleanJepa X.Y.Z"` and push that
+   tag. The release workflow reruns CI, builds the wheel and sdist, and runs `twine check`.
+3. Approve the `pypi` deployment and wait for Trusted Publishing to succeed. Keep tokens out
+   of the repository.
+4. Run `gh release create vX.Y.Z --verify-tag --generate-notes`. PR titles supply the changelog.
+5. In a fresh Colab or CI environment, install `cleanjepa==X.Y.Z`, import it, and run the
+   README library example. Yank a broken release and publish a patch. Never reuse a version.
