@@ -702,3 +702,83 @@ def test_pretrain_image_masked_relations_shared_prefix_and_val_residuals() -> No
     assert enc.training and pred.training
     assert math.isfinite(val_metrics["val_nmse"]) and math.isfinite(val_metrics["val_r2"])
     assert val_metrics["val_r2"] == pytest.approx(1.0 - val_metrics["val_nmse"], abs=1e-5)
+
+
+@pytest.mark.parametrize("gather_reg", [False, True])
+def test_multiview_forward_loss_fp32_anchor_grads_and_per_view_stats(
+    monkeypatch: pytest.MonkeyPatch, gather_reg: bool
+) -> None:
+    mod = _load_recipe("pretrain_image")
+    z_fp32 = torch.tensor(
+        [
+            [[128.0, -128.0], [131.0, -131.0], [134.0, -134.0]],
+            [[134.0, -134.0], [137.0, -137.0], [140.0, -140.0]],
+        ],
+        dtype=torch.float32,
+    )
+    z_bf16 = z_fp32.to(torch.bfloat16).requires_grad_(True)
+
+    def fixed_views(
+        images: torch.Tensor, *, generator: torch.Generator | None = None
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        return [images, images], [images]
+
+    def var_reg(emb: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        var = emb.var(dim=0, correction=0).mean()
+        return var, {"var": var.detach()}
+
+    monkeypatch.setattr(mod, "encode_multiview", lambda *_, **__: (z_bf16.detach(), z_bf16))
+
+    loss, pred_loss, reg_loss, cos_sim, diag_emb, extra = mod.multiview_forward_loss(
+        raw_images=torch.zeros(2, 3, 4, 4),
+        enc_run=torch.nn.Identity(),
+        proj_run=torch.nn.Identity(),
+        objective=var_reg,
+        masker=fixed_views,
+        mask_gen=torch.Generator().manual_seed(0),
+        img_size=4,
+        use_cls=True,
+        device=torch.device("cpu"),
+        amp_dtype=torch.bfloat16,
+        use_amp=True,
+        reg_weight=0.5,
+        gather_reg=gather_reg,
+    )
+
+    assert all(t.dtype == torch.float32 for t in (loss, pred_loss, reg_loss, cos_sim, diag_emb))
+    assert pred_loss.item() == pytest.approx(8.25, abs=1e-6)
+    assert reg_loss.item() == pytest.approx(9.0, abs=1e-6)
+    assert loss.item() == pytest.approx(12.75, abs=1e-6)
+    assert cos_sim.item() == pytest.approx(1.0, abs=1e-6)
+    assert extra["var"] == pytest.approx(9.0, abs=1e-6)
+    torch.testing.assert_close(diag_emb, z_fp32[:, 0], atol=1e-6, rtol=0.0)
+
+    loss.backward()
+    assert z_bf16.grad is not None
+    expected_grad = torch.tensor([
+        [[-0.875, 0.875], [-0.375, 0.375], [0.5, -0.5]],
+        [[-0.375, 0.375], [0.125, -0.125], [1.0, -1.0]],
+    ])
+    torch.testing.assert_close(z_bf16.grad.float(), expected_grad, atol=1e-6, rtol=0.0)
+
+    bf16_mean = z_bf16.detach()[:, :2].mean(dim=1, keepdim=True).float()
+    bf16_pred = (z_fp32 - bf16_mean).square().mean()
+    assert bf16_pred.item() == pytest.approx(7.0, abs=1e-6)
+    assert abs(pred_loss.item() - bf16_pred.item()) == pytest.approx(1.25, abs=1e-6)
+
+    z_det = z_fp32.clone().requires_grad_(True)
+    det_pred = (z_det - z_det[:, :2].mean(dim=1, keepdim=True).detach()).square().mean()
+    det_reg, _ = mod.call_regularizer(var_reg, z_det)
+    (det_pred + 0.5 * det_reg).backward()
+    assert z_det.grad is not None
+    expected_det = torch.tensor([
+        [[-0.5, 0.5], [0.0, 0.0], [0.5, -0.5]],
+        [[0.0, 0.0], [0.5, -0.5], [1.0, -1.0]],
+    ])
+    torch.testing.assert_close(z_det.grad, expected_det, atol=1e-6, rtol=0.0)
+    grad_gap = (z_bf16.grad.float()[:, :2] - z_det.grad[:, :2]).abs().max().item()
+    assert grad_gap == pytest.approx(0.375, abs=1e-6)
+
+    pooled_reg, _ = mod.call_regularizer(var_reg, z_fp32.reshape(-1, 2))
+    assert pooled_reg.item() == pytest.approx(15.0, abs=1e-6)
+    assert abs(reg_loss.item() - pooled_reg.item()) == pytest.approx(6.0, abs=1e-6)

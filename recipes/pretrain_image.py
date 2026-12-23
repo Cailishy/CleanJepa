@@ -102,6 +102,7 @@ from cleanjepa import (
     pick_device,
     plan_execution,
     prediction_residuals,
+    reduce_stat_axes,
     resolve_target,
     run_metadata,
     synchronize,
@@ -474,16 +475,20 @@ def multiview_forward_loss(
         feats_views, z_views = encode_multiview(
             enc_run, proj_run, global_views, local_views, img_size=img_size, use_cls=use_cls
         )
-        # Anchor is the mean of global views with NO stop-gradient (LeJEPA formulation).
-        z_global_mean = z_views[:, :num_global].mean(dim=1, keepdim=True)  # (B, 1, D_proj)
-        pred_loss = (z_views.float() - z_global_mean.float()).square().mean()
-        reg_emb = all_gather_with_grad(z_views) if gather_reg else z_views
-        reg_loss, extra_stats = call_regularizer(objective, reg_emb)
-        loss = pred_loss + reg_weight * reg_loss
+
+    z_views_fp32 = z_views.float()  # (B, V, D_proj)
+    z_global_mean = z_views_fp32[:, :num_global].mean(dim=1, keepdim=True)  # (B, 1, D_proj)
+    pred_loss = (z_views_fp32 - z_global_mean).square().mean()
+
+    reg_emb = all_gather_with_grad(z_views).float() if gather_reg else z_views_fp32
+    reg_loss, extra_stats = reduce_stat_axes(
+        reg_emb, (0,), lambda grouped: call_regularizer(objective, grouped)
+    )
+    loss = pred_loss + reg_weight * reg_loss
 
     cos_sim = F.cosine_similarity(
-        z_views.detach().float(),
-        z_global_mean.detach().float().expand_as(z_views),
+        z_views_fp32.detach(),
+        z_global_mean.detach().expand_as(z_views_fp32),
         dim=-1,
     ).mean()
     diag_emb = feats_views[:, 0].detach().float()  # (B, D_enc)
