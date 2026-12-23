@@ -46,19 +46,113 @@ The [1.x tracker](https://github.com/HappyFox001/CleanJepa/issues/131) records t
 | Cost analysis | What limits throughput or batch size? | Time, memory, and communication across data loading, encoding, prediction, loss, backward, and updates | A training trace identifies the limiting stage. A cost model predicts how it scales with context length, target count, or horizon. A controlled sweep tests that prediction. |
 | Execution | Which work can we avoid without changing learning? | Batching, shared computation, selective recomputation, distributed statistics, latent rollouts | An optimized path matches reference outputs, gradients, and updates within stated tolerances. A repeatable comparison identifies when it helps and what it costs in memory. |
 
-## Phased Milestones (toward v2.0)
+## Migration from 1.x to 2.0
 
 Three workloads guide the design. **Masked prediction** tests visibility and target grouping.
 **Multi-view learning** tests shared encoders and the axes over which statistics are computed.
 **Action-conditioned prediction** tests temporal dependencies and branching futures.
 Each workload should expose a different constraint on the same small core.
 
-| Milestone | Focus | Key deliverables |
+Keep development on `v2/infra` through maintainer acceptance. Each stage has an independent
+exit test. Preserve the eager implementation throughout migration.
+
+### 1. Establish the 1.x reference
+
+- Exercise the image, video, multimodal and world-model recipes, planning, evaluation,
+  official weight loading and existing `cleanjepa/v2` bundles. Record the source revisions,
+  input fingerprints, resolved configs, model outputs and update order outside the checkout.
+- Reproduce one small CPU step per family. Check an epoch-boundary restart against uninterrupted
+  training with the same schedule. Reject incompatible model, dataset and objective changes.
+- Keep the public tensor and module entry points usable. Document each changed call or default
+  and its migration in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+### 2. Express predictions with user modules
+
+- Start with ordinary PyTorch loops in [the examples](examples/v2_express/). Add a relation
+  when a caller needs to describe a dependency. Derive gathers, attention masks, target
+  gradients and statistical reductions from that same dependency at execution.
+- Check isolated targets, joint targets, independent views and causal action histories.
+  Perturb a forbidden input and test the protected output and its source gradient through
+  multiple layers. Include a leaking control and a training-mode normalization control.
+- Verify that a new encoder and predictor work without library edits. Keep training,
+  optimization, teacher updates and logging visible to the caller.
+
+### 3. Make learning and cost observable
+
+- Build reproducible failure controls. Report held-out error with target variance,
+  normalized error, effective rank and gradient paths. Compare with a healthy control at
+  similar raw error. Verify identical subsequent updates with diagnostics enabled and disabled.
+- Trace input, masks, teacher, context, predictor, loss, backward, optimizer and EMA separately.
+  Sweep context length, targets, views or rollout horizon one at a time. Check estimated
+  FLOPs and saved activations against hand calculations. Measure latency and peak allocation
+  separately, including transfers and communication where applicable.
+
+### 4. Connect the execution paths
+
+- For each expensive operation, identify the outputs needed by the loss and other consumers.
+  Prove which intermediate states agree across branches at each layer. Account for positions,
+  conditioning, stochastic operations, buffers and the lifetime of the autograd graph.
+- Compare explicit loops, folded batches and legal packed or shared execution. Apply one
+  optimization in at least two real workloads. Keep independent PyTorch fallbacks. Test the
+  cases where context reads target positions and where a rolling window changes positions.
+- Compare output, loss, gradient presence and values, parameters, buffers, optimizer and
+  EMA state under matched RNG and dtype tolerances. Warm up and alternate backends in
+  [bench_speed.py](recipes/bench_speed.py). Report slower shapes and memory regressions too.
+  Separate kernel timings from end-to-end training steps.
+
+### 5. Review the complete architecture before training comparisons
+
+Walk each workload from raw tensors through the loss and back to its parameter updates.
+The same user operation must work independently of a recipe, including under eager execution.
+Remove metadata that only appears in diagnostics or printed plans and has no effect on a
+computation or check. Use focused unit and integration fixtures for this review.
+
+| Workload | Contract to verify | Failure control |
 |---|---|---|
-| **1. Express** | Describe the task | Write minimal PyTorch reference loops for all three workloads. Identify shared operations and keep workload-specific choices in the loops. Demonstrate a custom encoder and predictor without changing library code. |
-| **2. Understand** | Diagnose real training runs | Capture a reproducible learning failure and a measured systems bottleneck. Connect each to a specific prediction, gradient path, or operation. Provide a small regression test and a way to reproduce the diagnosis on another model. |
-| **3. Execute** | Optimize a measured bottleneck | Implement one optimization that applies to two workloads. Check numerical equivalence and measure end-to-end step time, peak memory, and the range of shapes where the reference remains preferable. |
-| **4. Release v2.0** | Support independent adoption | A contributor builds a new prediction task with public APIs and their own modules, diagnoses a bottleneck, and compares training cost at matched quality. Document migration from 1.x and verify supported pretrained weights and bundles. |
+| I-JEPA | Per-block prediction allows bidirectional attention within each separate context and target sequence. | Join targets or share a branch-dependent intermediate state. |
+| V-JEPA | Encode the teacher once per clip batch. Keep short and long mask groups separate through prediction and average their losses equally. | Pool tokens across unequal groups or use the wrong mask token. |
+| LeJEPA | Retain the gradient through the view mean and compute the configured statistics for each view. | Detach the mean, pool views into samples or change training-mode batch statistics. |
+| Action-conditioned models | Align each observed state with its action. Preserve the causal history, rollout window, positions and gradient through earlier predictions. | Perturb future actions or reuse a stale window. |
+| Multimodal and hierarchical models | Preserve modality-specific targets, temporal alignment, projection and update rules. | Swap a target or shift a temporal window. |
+| Planning | Preserve per-candidate scores, ordering and the selected action at bounded memory. | Mix candidates or reuse state after a condition changes. |
+
+Review these paths together with the public examples, checkpoint and weight compatibility,
+diagnostic isolation, cost estimates and backend fallbacks. Run the complete correctness
+suite before launching comparative training. Reopen the affected stage for every mismatch.
+
+### 6. Compare training and feed failures back into the core
+
+Compare I-JEPA, V-JEPA and LeJEPA with their reference implementations and the strongest
+equivalent native baselines. For each family, capture a full step trace, inspect held-out
+learning and representation health, and attribute each change to one operation at a time.
+Turn every discrepancy into a minimal regression test, then rerun the original workload.
+Use the action-conditioned and planning workloads to check that the same optimizations
+transfer beyond images and video.
+
+Use [Meta's V-JEPA](https://github.com/facebookresearch/jepa) as the reference. Pin the
+upstream revision and audit its ViT-L/16 preset, data sampling, augmentation, position
+encoding, two mask groups, mask tokens, loss reductions, optimizer schedule and EMA order.
+
+1. Replay identical clips, masks and initial weights in both implementations. Compare teacher
+   targets, predictions per group, loss, gradients and the full update. Verify a negative
+   control that changes a mask or reduction. Test interruption and resume.
+2. Run upstream and CleanJepa training on the same real video split, with paired seeds, equal
+   examples, precision, hardware and evaluation cadence. Separate a reduced-scale comparison
+   from a full upstream reproduction. Disclose every protocol deviation.
+3. Define the frozen-feature probe, held-out quality threshold and compute budget before
+   training. Track time, throughput, peak memory, latent health and GPU-hours to threshold.
+   Include misses. Preserve commands, logs, checkpoints and versioned results outside Git.
+
+### 7. Verify independent adoption
+
+- Install from the branch into a clean environment. Run the [README](README.md) example,
+  each small showcase, video training, resume, evaluation and loading a supported bundle.
+  Verify official weights and a user-supplied model. Keep heavy dependencies optional.
+- Run the complete CPU suite, lint, whitespace checks, Linux minimum-version CI, MPS where
+  available, CUDA AMP and compiled parity, and a multi-GPU training smoke test. Compare
+  distributed statistics and updates with a matched single-device reference.
+- Provide the maintainer with branch-specific commands, limitations and reproducible evidence.
+  Merge and publication are separate maintainer decisions.
 
 ## Out of Scope
 
