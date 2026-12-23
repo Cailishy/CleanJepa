@@ -5,10 +5,34 @@ Thanks for your interest in contributing to **CleanJepa**!
 ## Development Setup
 
 ```bash
-git clone https://github.com/HappyFox001/CleanJepa.git
+git clone --branch v2/infra https://github.com/HappyFox001/CleanJepa.git
 cd CleanJepa
 pip install -e ".[dev,wm]"
 ```
+
+## Migrating from 1.x
+
+Start from your existing PyTorch loop. Keep your optimizer, checkpoint and EMA update order.
+The [library example](README.md#use-it-as-a-library) shows one complete step.
+
+| Existing computation | Incremental change | What to check |
+|---|---|---|
+| Predict several image regions | Pass the original context and a `(B, K, M)` target index tensor to `MaskedPredictor`, or describe them once in a `PredictionRelation`. | Keep `context_reads_target=True` for bidirectional attention within each block. Only a read-only prefix can be reused. |
+| Gather targets from several views | Use `gather_tokens` on a full teacher encoding. Use `encode_once_and_gather` only when the entire node is visible to its encoder. | Apply the context mask **before** self-attention. Gathering visible tokens after encoding the full image leaks the target. |
+| Compute a statistic for each view | Use `reduce_stat_axes(z, (0,), regularizer)` on `(B, V, D)`. | The sample count is `B` for each of `V` groups. Flattening into `B * V` changes the loss. |
+| Predict several futures | Supply `H` observed states, `H - 1` past actions and `(B, K, T, A)` candidate actions to `JEPAWorldModel.predict_branches` with CLS representations. | Candidate action zero transitions from the last observation. Compare against individual sliding-window rollouts. |
+
+Before changing execution, perturb a forbidden input with `check_visibility`. Inspect both the
+protected prediction and its gradient with respect to a visible input. Use isolated modules
+with matched weights, buffers, RNG and mode for probes. `check_step_equivalence` compares
+predictions, loss and gradients. Separately compare the optimizer, parameters, buffers and
+teacher after the update. In particular, AdamW can update a parameter with a zero gradient
+while skipping one with no gradient.
+
+Use `StepProfiler.stage` around individual stages of the real loop. Include fetching the next
+batch and transferring it to the device. Compare this trace with `estimate_plan_cost` at
+fixed batch size, varying one axis at a time. A plan describes legal work. Its FLOPs and
+activation estimates cannot predict kernel launch overhead or measured peak allocation.
 
 Optional extras (`vision`, `video`, `multimodal`, `wm`, `kernels`, `logging`, `dev`) are defined
 in `pyproject.toml`.

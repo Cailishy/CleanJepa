@@ -24,39 +24,30 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#methods">Methods</a> ·
   <a href="#use-it-as-a-library">Library</a> ·
-  <a href="https://github.com/HappyFox001/CleanJepa/blob/main/ROADMAP.md">Roadmap</a> ·
-  <a href="https://github.com/HappyFox001/CleanJepa/blob/main/CONTRIBUTING.md">Contributing</a>
+  <a href="https://github.com/HappyFox001/CleanJepa/blob/v2/infra/ROADMAP.md">Roadmap</a> ·
+  <a href="https://github.com/HappyFox001/CleanJepa/blob/v2/infra/CONTRIBUTING.md">Contributing</a>
 </p>
 
 ---
 
-CleanJepa builds **image, video, and multimodal JEPAs** alongside **action-conditioned latent world models**:
-
-- **Clean PyTorch core.** Readable models, maskers, optimizers (`Muon`, WSD), regularizers, planners, probes, and retrieval — zero black-box wrappers.
-- **Orthogonal & composable.** Mix encoders, maskers, predictors, objectives, and optimizers via registries and flat YAML presets (`configs/`).
-- **Explicit loops.** Every recipe in `recipes/` reads top to bottom — no hidden `Trainer` classes.
-- **Official weights & scale.** One-line `from_pretrained` (including Meta I-JEPA, V-JEPA, V-JEPA 2, and V-JEPA 2-AC), `torch.compile`, BF16/FP8, activation checkpointing, DDP/FSDP2, and optional Triton kernels (`SIGReg`, `RDMReg`, 3D RoPE).
+CleanJepa lets you express **what a prediction can see**, check which representations learn,
+and measure the cost of different executions. Bring your own PyTorch modules and training loop.
+The same tensor operations work with images, video, multiple views and action histories.
 
 ## Quick start
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/HappyFox001/CleanJepa/main/assets/demo.avif" width="100%" alt="Microduck kicking a ball on ice, PushT, and OGBench Cube" />
-</p>
-
-Train the Microduck ice sidecar (needs [uv](https://docs.astral.sh/uv/) and one CUDA GPU):
+Install the development branch in a fresh Python environment.
 
 ```bash
-# 1. Get CleanJepa
-git clone https://github.com/HappyFox001/CleanJepa.git && cd CleanJepa
-
-# 2. Install the Microduck simulator (MuJoCo Warp) and CleanJepa into its environment
-git clone https://github.com/pollen-robotics/microduck_rl.git ../microduck_rl && uv sync --project ../microduck_rl \
-    && uv pip install --python ../microduck_rl/.venv/bin/python -e . --no-deps
-
-# 3. Train the JEPA sidecar on flat ground, then the ice-soccer adapter on ice
-../microduck_rl/.venv/bin/python examples/microduck_ice/microduck_ice_jepa.py train-jepa --microduck-rl ../microduck_rl \
-    && ../microduck_rl/.venv/bin/python examples/microduck_ice/microduck_ice_soccer.py train-soccer --microduck-rl ../microduck_rl
+git clone --branch v2/infra https://github.com/HappyFox001/CleanJepa.git
+cd CleanJepa
+python -m pip install -e .
 ```
+
+Try the [CPU example](#use-it-as-a-library) below. The
+[showcases](https://github.com/HappyFox001/CleanJepa/tree/v2/infra/examples/v2_express)
+use custom modules. For a simulator example, see
+[Microduck on ice](https://github.com/HappyFox001/CleanJepa/tree/v2/infra/examples/microduck_ice).
 
 ## Methods
 
@@ -82,50 +73,48 @@ Everything composes from the same orthogonal registries (`encoders`, `masking`, 
 
 ## Use it as a library
 
-```bash
-pip install cleanjepa
-```
+Here each target block is predicted separately. Its context can attend to that block's
+positions, so the predictor must keep a separate context state for each block. The teacher
+encodes each image once. The loss averages over images, blocks, positions and features.
 
 ```python
 import torch
 from cleanjepa import (
-    EMAEncoder,
-    MaskedPredictor,
-    MultiBlock2DMasker,
-    ViTEncoder,
-    apply_activation_checkpointing,
-    build_optimizer,
+    EMAEncoder, MaskedPredictor, MultiBlock2DMasker, PredictionRelation,
+    ViTEncoder, gather_tokens, resolve_target,
 )
 
-enc = ViTEncoder(
-    img_size=64, patch_size=8, embed_dim=192, depth=6, heads=3,
-    use_cls_token=False, pos_embed_type="sincos", norm_eps=1e-6,
-)
-apply_activation_checkpointing(enc)
-ema = EMAEncoder(enc)
-pred = MaskedPredictor(
-    enc.num_patches, enc_dim=192, pred_dim=192, depth=2, heads=3,
-    pos_embed_type="sincos", independent_targets=True,
-)
+enc = ViTEncoder(img_size=64, patch_size=8, embed_dim=96, depth=2, heads=3,
+                 use_cls_token=False)
+teacher = EMAEncoder(enc)
+pred = MaskedPredictor(enc.num_patches, enc_dim=96, pred_dim=96, depth=2, heads=3)
+opt = torch.optim.AdamW([*enc.parameters(), *pred.parameters()], lr=1e-3)
 masker = MultiBlock2DMasker(grid_size=enc.grid_size, num_targets=4)
-opt = build_optimizer([enc, pred], {"optimizer": "muon", "lr": 1e-3})
 
 images = torch.randn(4, 3, 64, 64)
-ctx_idx, tgt_blocks = masker(images.size(0), return_blocks=True)
-preds = pred(enc(images, mask_indices=ctx_idx, return_tokens="patches"), ctx_idx, tgt_blocks)
-with torch.no_grad():
-    targets = ema(images, return_tokens="patches")
-loss = sum(
-    (p - targets.gather(1, b.unsqueeze(-1).expand(-1, -1, 192))).abs().mean()
-    for p, b in zip(preds, tgt_blocks)
+context, blocks = masker(len(images), return_blocks=True)
+rel = PredictionRelation(
+    name="regions", source="visible", target="teacher",
+    source_indices=context, target_indices=torch.stack(blocks, dim=1),
+    visibility="isolated", context_reads_target=True, stop_gradient_target=True,
 )
+
+opt.zero_grad(set_to_none=True)
+x = enc(images, mask_indices=rel.source_indices, return_tokens="patches")
+y = pred.forward_relations(x, [rel])[rel.name]  # (B, K, M, D)
+h = teacher(images, return_tokens="patches")
+target = gather_tokens(h, rel.target_indices)
+target = resolve_target(target, stop_gradient=rel.stop_gradient_target)
+loss = torch.nn.functional.smooth_l1_loss(y.float(), target.float())
 loss.backward()
 opt.step()
-
-# Load exported CleanJepa bundles or official Meta I-JEPA / V-JEPA / V-JEPA 2 weights:
-# from cleanjepa import from_pretrained
-# enc = from_pretrained("vjepa2-vitl16")  # or "ijepa-vith14-in1k", "vjepa-vitl16"
+teacher.update(enc, momentum=0.996)
+print(loss.item())
 ```
+
+For multiple predictions, pass a `PredictionGraph` to `plan_execution`. Use
+`check_visibility` on an isolated copy to test dependencies. Time the actual steps with
+`StepProfiler`. See the [migration guide](https://github.com/HappyFox001/CleanJepa/blob/v2/infra/CONTRIBUTING.md#migrating-from-1x).
 
 ## Layout
 
@@ -139,7 +128,7 @@ tests/       Fast CPU tests, one file per area
 
 ## Learn more
 
-- [ROADMAP.md](https://github.com/HappyFox001/CleanJepa/blob/main/ROADMAP.md) · [CONTRIBUTING.md](https://github.com/HappyFox001/CleanJepa/blob/main/CONTRIBUTING.md) · [MIT License](https://github.com/HappyFox001/CleanJepa/blob/main/LICENSE)
+- [ROADMAP.md](https://github.com/HappyFox001/CleanJepa/blob/v2/infra/ROADMAP.md) · [CONTRIBUTING.md](https://github.com/HappyFox001/CleanJepa/blob/v2/infra/CONTRIBUTING.md) · [MIT License](https://github.com/HappyFox001/CleanJepa/blob/main/LICENSE)
 
 ```bibtex
 @software{cleanjepa,
