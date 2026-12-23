@@ -7,12 +7,15 @@ import torch
 from torch import nn
 
 from cleanjepa import (
+    PredictionRelation,
     StepProfiler,
     estimate_transformer_cost,
     gradient_norms,
     latent_diagnostics,
     prediction_residuals,
 )
+from cleanjepa.cost import estimate_branch_attention_cost, estimate_plan_cost
+from cleanjepa.relations import plan_execution
 
 
 def test_prediction_residuals_known_answers_and_collapse_separation() -> None:
@@ -117,3 +120,149 @@ def test_step_profiler_and_transformer_cost_model() -> None:
 
     c_long = estimate_transformer_cost(2, 8, 8, depth=1, mlp_ratio=4.0, num_groups=1, bytes_per_elem=2)
     assert c_long.attn_flops_share > c1.attn_flops_share
+
+
+def test_branch_attention_cost_hand_computed_all_strategies() -> None:
+    # B=2, C=4, M=2, K=3, D=8, depth=2, mlp_ratio=4.0, bytes_per_elem=2:
+    # D^2 = 64, elems/token/layer = (7 + 4) * 8 = 88, mlp_elems/token = (1 + 4) * 8 = 40.
+    B, C, M, K, D, depth = 2, 4, 2, 3, 8, 2
+
+    loop_cost = estimate_branch_attention_cost(B, C, M, K, D, depth, strategy="loop")
+    folded_cost = estimate_branch_attention_cost(B, C, M, K, D, depth, strategy="folded_batch")
+    ref_folded = estimate_transformer_cost(B, C + M, D, depth, num_groups=K)
+    assert loop_cost == folded_cost == ref_folded
+    # Hand-computed: tokens/layer = 3 * 6 = 18; proj=36864, attn=13824, mlp=73728 -> 124416.
+    assert folded_cost.forward_flops == pytest.approx(124416.0)
+    assert folded_cost.train_step_flops == pytest.approx(3.0 * 124416.0)
+    assert folded_cost.attn_flops_share == pytest.approx(13824.0 / 124416.0)
+
+    # Skipping final-layer prefix MLP removes K * C = 12 token-MLPs per batch item:
+    # d_mlp = 4 * 4 * 2 * 12 * 64 = 24576 FLOPs, d_act = 2 * 12 * 40 * 2 = 1920 bytes.
+    folded_skip = estimate_branch_attention_cost(
+        B, C, M, K, D, depth, strategy="folded_batch", skip_final_prefix_mlp=True
+    )
+    assert folded_skip.forward_flops == pytest.approx(124416.0 - 24576.0)
+    assert folded_skip.activation_bytes == folded_cost.activation_bytes - 1920
+
+    # Dense packed_masked: tokens/layer = C + K*M = 10, attn_pairs = 10^2 = 100.
+    packed_cost = estimate_branch_attention_cost(B, C, M, K, D, depth, strategy="packed_masked")
+    ref_packed = estimate_transformer_cost(B, C + K * M, D, depth, num_groups=1)
+    assert packed_cost == ref_packed
+    # proj=20480, attn=12800, mlp=40960 -> 74240.
+    assert packed_cost.forward_flops == pytest.approx(74240.0)
+
+    # True two-phase shared_prefix: tokens/layer = 10, attn_pairs = 4^2 + 3*(4*2 + 2^2) = 52.
+    # proj=20480, attn = 4 * 2 * 52 * 8 * 2 = 6656, mlp=40960 -> 68096.
+    shared_cost = estimate_branch_attention_cost(B, C, M, K, D, depth, strategy="shared_prefix")
+    assert shared_cost.forward_flops == pytest.approx(68096.0)
+    assert shared_cost.attn_flops_share == pytest.approx(6656.0 / 68096.0)
+    assert shared_cost.activation_bytes == packed_cost.activation_bytes
+
+    # Wasted attention FLOPs in packed_masked = K*C*M (upper-right) + K*(K-1)*M^2 (cross-branch).
+    wasted_pairs = K * C * M + K * (K - 1) * M * M  # 24 + 24 = 48
+    expected_wasted_flops = 4.0 * B * wasted_pairs * D * depth  # 6144.0
+    assert packed_cost.forward_flops - shared_cost.forward_flops == pytest.approx(
+        expected_wasted_flops
+    )
+
+    # Causal shared_prefix halves only the C^2 and M^2 triangles, keeping rectangular C*M intact:
+    # attn_pairs = 0.5*16 + 3*(8 + 0.5*4) = 38 -> attn = 4 * 2 * 38 * 8 * 2 = 4864 -> fwd = 66304.
+    shared_causal = estimate_branch_attention_cost(
+        B, C, M, K, D, depth, strategy="shared_prefix", causal=True
+    )
+    assert shared_causal.forward_flops == pytest.approx(66304.0)
+    assert shared_causal.attn_flops_share == pytest.approx(4864.0 / 66304.0)
+
+    # shared_prefix + skip_final_prefix_mlp subtracts C = 4 prefix MLP tokens:
+    # d_mlp = 4 * 4 * 2 * 4 * 64 = 8192 FLOPs, d_act = 2 * 4 * 40 * 2 = 640 bytes.
+    shared_skip = estimate_branch_attention_cost(
+        B, C, M, K, D, depth, strategy="shared_prefix", skip_final_prefix_mlp=True
+    )
+    assert shared_skip.forward_flops == pytest.approx(68096.0 - 8192.0)
+    assert shared_skip.activation_bytes == shared_cost.activation_bytes - 640
+
+    # Sanity identity: for K=1 and causal=True, shared_prefix and folded_batch are identical.
+    c_sp1 = estimate_branch_attention_cost(B, C, M, 1, D, depth, strategy="shared_prefix", causal=True)
+    c_fb1 = estimate_branch_attention_cost(B, C, M, 1, D, depth, strategy="folded_batch", causal=True)
+    assert c_sp1 == c_fb1
+
+    # Boundary validation.
+    with pytest.raises(ValueError, match="strategy"):
+        estimate_branch_attention_cost(B, C, M, K, D, depth, strategy="unknown")
+    with pytest.raises(ValueError, match="prefix_len"):
+        estimate_branch_attention_cost(B, -1, M, K, D, depth, strategy="shared_prefix")
+    with pytest.raises(ValueError, match="must be >= 1"):
+        estimate_branch_attention_cost(B, C, 0, K, D, depth, strategy="shared_prefix")
+    with pytest.raises(ValueError, match="mlp_ratio"):
+        estimate_branch_attention_cost(B, C, M, K, D, depth, strategy="shared_prefix", mlp_ratio=0.0)
+
+
+def test_branch_attention_cost_scaling_and_crossover() -> None:
+    # Regime 1 (large prefix C, modest M): shared_prefix < packed_masked < folded_batch.
+    kw_large_c = dict(batch_size=8, prefix_len=196, branch_len=16, num_branches=4, dim=384, depth=6)
+    sp_lg = estimate_branch_attention_cost(**kw_large_c, strategy="shared_prefix")
+    pm_lg = estimate_branch_attention_cost(**kw_large_c, strategy="packed_masked")
+    fb_lg = estimate_branch_attention_cost(**kw_large_c, strategy="folded_batch")
+    assert sp_lg.forward_flops < pm_lg.forward_flops < fb_lg.forward_flops
+    assert sp_lg.activation_bytes < fb_lg.activation_bytes
+
+    # Regime 2 (crossover: small prefix C, large branches M, high K):
+    # Wasted K(K-1)M^2 cross-branch tiles make packed_masked WORSE than folded_batch,
+    # while true two-phase shared_prefix beats both.
+    kw_small_c = dict(batch_size=8, prefix_len=4, branch_len=64, num_branches=8, dim=64, depth=4)
+    sp_sm = estimate_branch_attention_cost(**kw_small_c, strategy="shared_prefix")
+    pm_sm = estimate_branch_attention_cost(**kw_small_c, strategy="packed_masked")
+    fb_sm = estimate_branch_attention_cost(**kw_small_c, strategy="folded_batch")
+    assert pm_sm.forward_flops > fb_sm.forward_flops
+    assert sp_sm.forward_flops < fb_sm.forward_flops < pm_sm.forward_flops
+
+    # Regime 3 (zero prefix C=0): shared_prefix matches folded_batch and still beats packed_masked.
+    kw_zero_c = dict(batch_size=4, prefix_len=0, branch_len=16, num_branches=4, dim=64, depth=2)
+    sp_z = estimate_branch_attention_cost(**kw_zero_c, strategy="shared_prefix")
+    fb_z = estimate_branch_attention_cost(**kw_zero_c, strategy="folded_batch")
+    pm_z = estimate_branch_attention_cost(**kw_zero_c, strategy="packed_masked")
+    assert sp_z == fb_z
+    assert sp_z.forward_flops < pm_z.forward_flops
+
+
+def test_estimate_plan_cost_tracks_execution_plan() -> None:
+    B, C, M, K, D, depth = 4, 32, 8, 4, 64, 3
+    ctx_idx = torch.arange(B * C).reshape(B, C)
+    tgt_idx = [torch.arange(k * B * M, (k + 1) * B * M).reshape(B, M) for k in range(K)]
+
+    (plan_iso,) = plan_execution([
+        PredictionRelation(f"p_{k}", "ctx", "tgt", ctx_idx, tgt_idx[k], visibility="isolated")
+        for k in range(K)
+    ])
+    (plan_ijepa,) = plan_execution([
+        PredictionRelation(
+            f"i_{k}", "ctx", "tgt", ctx_idx, tgt_idx[k],
+            visibility="isolated", context_reads_target=True,
+        )
+        for k in range(K)
+    ])
+    (plan_causal,) = plan_execution([
+        PredictionRelation(f"c_{k}", "hist", "fut", condition=torch.randn(B, M, 2), visibility="causal")
+        for k in range(K)
+    ])
+    (plan_joint,) = plan_execution([
+        PredictionRelation(f"j_{k}", "ctx", "tgt", ctx_idx, tgt_idx[k], visibility="full")
+        for k in range(K)
+    ])
+
+    shape = dict(batch_size=B, prefix_len=C, branch_len=M, dim=D, depth=depth)
+    assert estimate_plan_cost(plan_iso, **shape) == estimate_branch_attention_cost(
+        B, C, M, K, D, depth, strategy="shared_prefix", causal=False, skip_final_prefix_mlp=True
+    )
+    assert estimate_plan_cost(plan_ijepa, **shape) == estimate_branch_attention_cost(
+        B, C, M, K, D, depth, strategy="folded_batch", causal=False, skip_final_prefix_mlp=True
+    )
+    assert estimate_plan_cost(plan_causal, **shape) == estimate_branch_attention_cost(
+        B, C, M, K, D, depth, strategy="shared_prefix", causal=True, skip_final_prefix_mlp=True
+    )
+    assert estimate_plan_cost(plan_joint, **shape) == estimate_branch_attention_cost(
+        B, C, M, K, D, depth, strategy="packed_masked", causal=False, skip_final_prefix_mlp=True
+    )
+
+    with pytest.raises(TypeError, match="ExecutionPlan"):
+        estimate_plan_cost("not_a_plan", **shape)  # type: ignore[arg-type]

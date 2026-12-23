@@ -21,6 +21,7 @@ from cleanjepa import (
     check_visibility,
     visibility_attention_mask,
 )
+from cleanjepa.relations import ExecutionPlan, plan_execution
 
 
 def test_prediction_relation_and_graph_validation_and_grouping() -> None:
@@ -53,6 +54,192 @@ def test_prediction_relation_and_graph_validation_and_grouping() -> None:
         PredictionGraph((r0, r0))
     with pytest.raises(ValueError, match="at least one"):
         PredictionGraph(())
+
+
+def test_prediction_relation_context_reads_target_and_stat_axes_validation() -> None:
+    ctx = torch.tensor([[0, 1], [2, 3]])
+    tgt = torch.tensor([[4, 5], [6, 7]])
+
+    # Default resolution of context_reads_target from visibility.
+    assert PredictionRelation("f", "ctx", "tgt", visibility="full").context_reads_target is True
+    assert PredictionRelation("i", "ctx", "tgt", visibility="isolated").context_reads_target is False
+    assert PredictionRelation("c", "ctx", "tgt", visibility="causal").context_reads_target is False
+
+    # Isolated supports both False (prefix-isolated) and True (bidirectional per-block I-JEPA).
+    r_prefix = PredictionRelation(
+        "iso_prefix", "ctx", "tgt", ctx, tgt, visibility="isolated", context_reads_target=False
+    )
+    r_bidir = PredictionRelation(
+        "iso_bidir", "ctx", "tgt", ctx, tgt, visibility="isolated", context_reads_target=True
+    )
+    r_stat0 = PredictionRelation(
+        "stat0", "ctx", "tgt", ctx, tgt, visibility="isolated", stat_axes=(0,)
+    )
+    r_stat01 = PredictionRelation(
+        "stat01", "ctx", "tgt", ctx, tgt, visibility="isolated", stat_axes=(0, 1)
+    )
+    assert r_prefix.context_reads_target is False
+    assert r_bidir.context_reads_target is True
+    assert r_stat0.stat_axes == (0,)
+    assert r_stat01.stat_axes == (0, 1)
+
+    # batch_groups separates differing context_reads_target and differing stat_axes.
+    graph = PredictionGraph((r_prefix, r_bidir, r_stat0, r_stat01))
+    assert [[r.name for r in g] for g in graph.batch_groups()] == [
+        ["iso_prefix"],
+        ["iso_bidir"],
+        ["stat0"],
+        ["stat01"],
+    ]
+
+    # Invalid visibility / context_reads_target combinations and types.
+    with pytest.raises(ValueError, match="visibility='full'"):
+        PredictionRelation("bad_full", "a", "b", visibility="full", context_reads_target=False)
+    with pytest.raises(ValueError, match="visibility='causal'"):
+        PredictionRelation("bad_causal", "a", "b", visibility="causal", context_reads_target=True)
+    with pytest.raises(TypeError, match="context_reads_target"):
+        PredictionRelation("bad_crt", "a", "b", visibility="isolated", context_reads_target=1)  # type: ignore[arg-type]
+
+    # Invalid stat_axes boundaries.
+    with pytest.raises(TypeError, match="tuple of ints"):
+        PredictionRelation("bad_list", "a", "b", stat_axes=[0])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="non-empty"):
+        PredictionRelation("bad_empty", "a", "b", stat_axes=())
+    with pytest.raises(TypeError, match="must be ints"):
+        PredictionRelation("bad_bool", "a", "b", stat_axes=(True,))
+    with pytest.raises(ValueError, match="unique"):
+        PredictionRelation("bad_dup", "a", "b", stat_axes=(0, 0))
+
+
+def test_plan_execution_four_jepa_patterns_and_edge_cases() -> None:
+    B, C, M, K = 2, 4, 2, 3
+    ctx_idx = torch.arange(B * C).reshape(B, C)
+    tgt_idx = [torch.arange(k * B * M, (k + 1) * B * M).reshape(B, M) for k in range(K)]
+
+    # 1. I-JEPA bidirectional-isolated: context reads its own target block -> cannot share prefix.
+    ijepa_rels = [
+        PredictionRelation(
+            f"ijepa_{k}", "ctx", "tgt", ctx_idx, tgt_idx[k],
+            group="targets", visibility="isolated", context_reads_target=True,
+        )
+        for k in range(K)
+    ]
+    (ijepa_plan,) = plan_execution(ijepa_rels)
+    assert ijepa_plan == ExecutionPlan(
+        relations=tuple(ijepa_rels),
+        strategy="folded_batch",
+        visibility="isolated",
+        context_reads_target=True,
+        can_share_prefix=False,
+        can_skip_final_prefix_mlp=True,
+        causal_prefix=False,
+        causal_branches=False,
+        stop_gradient_target=True,
+        stat_axes=None,
+    )
+
+    # 2. Prefix-isolated masked: context never reads targets + shared ctx_idx -> shared_prefix.
+    prefix_iso_rels = [
+        PredictionRelation(
+            f"iso_{k}", "ctx", "tgt", ctx_idx, tgt_idx[k],
+            group="targets", visibility="isolated", context_reads_target=False,
+        )
+        for k in range(K)
+    ]
+    (prefix_iso_plan,) = plan_execution(PredictionGraph(tuple(prefix_iso_rels)))
+    assert prefix_iso_plan == ExecutionPlan(
+        relations=tuple(prefix_iso_rels),
+        strategy="shared_prefix",
+        visibility="isolated",
+        context_reads_target=False,
+        can_share_prefix=True,
+        can_skip_final_prefix_mlp=True,
+        causal_prefix=False,
+        causal_branches=False,
+        stop_gradient_target=True,
+        stat_axes=None,
+    )
+
+    # 3. Causal-branching world model / planner: shared history node + K action rollouts.
+    actions = [torch.randn(B, 4, 2) for _ in range(K)]
+    causal_rels = [
+        PredictionRelation(
+            f"branch_{k}", "history", "future", condition=actions[k],
+            group="rollouts", visibility="causal", stat_axes=(0,),
+        )
+        for k in range(K)
+    ]
+    (causal_plan,) = plan_execution(causal_rels)
+    assert causal_plan == ExecutionPlan(
+        relations=tuple(causal_rels),
+        strategy="shared_prefix",
+        visibility="causal",
+        context_reads_target=False,
+        can_share_prefix=True,
+        can_skip_final_prefix_mlp=True,
+        causal_prefix=True,
+        causal_branches=True,
+        stop_gradient_target=True,
+        stat_axes=(0,),
+    )
+
+    # 4. Joint V-JEPA: visibility="full" over shared context and K target blocks -> joint.
+    joint_rels = [
+        PredictionRelation(
+            f"vjepa_{k}", "ctx", "tgt", ctx_idx, tgt_idx[k],
+            group="targets", visibility="full", stop_gradient_target=False,
+        )
+        for k in range(K)
+    ]
+    (joint_plan,) = plan_execution(joint_rels)
+    assert joint_plan == ExecutionPlan(
+        relations=tuple(joint_rels),
+        strategy="joint",
+        visibility="full",
+        context_reads_target=True,
+        can_share_prefix=False,
+        can_skip_final_prefix_mlp=True,
+        causal_prefix=False,
+        causal_branches=False,
+        stop_gradient_target=False,
+        stat_axes=None,
+    )
+
+    # Edge case: distinct source_indices objects (even with equal values!) MUST NOT share prefix.
+    distinct_ctx_rels = [
+        PredictionRelation(
+            f"dist_{k}", "ctx", "tgt", ctx_idx.clone(), tgt_idx[k],
+            group="targets", visibility="isolated", context_reads_target=False,
+        )
+        for k in range(2)
+    ]
+    (distinct_plan,) = plan_execution(distinct_ctx_rels)
+    assert distinct_plan.strategy == "folded_batch"
+    assert distinct_plan.can_share_prefix is False
+
+    # Edge case: distinct source_indices with visibility="full" cannot pack into one joint prefix.
+    distinct_full = [
+        PredictionRelation(f"df_{k}", "ctx", "tgt", ctx_idx.clone(), tgt_idx[k], visibility="full")
+        for k in range(2)
+    ]
+    (distinct_full_plan,) = plan_execution(distinct_full)
+    assert distinct_full_plan.strategy == "folded_batch"
+    assert distinct_full_plan.can_share_prefix is False
+
+    # Edge case: singleton self-prediction without separate prefix cannot skip final prefix MLP.
+    self_ar = PredictionRelation("ar", "tokens", "tokens", visibility="causal")
+    (self_ar_plan,) = plan_execution([self_ar])
+    assert self_ar_plan.strategy == "single"
+    assert self_ar_plan.can_share_prefix is False
+    assert self_ar_plan.can_skip_final_prefix_mlp is False
+    assert self_ar_plan.causal_prefix is True and self_ar_plan.causal_branches is True
+
+    # Mixed graph preserves first-appearance group order.
+    mixed_plans = plan_execution([*prefix_iso_rels, self_ar, *ijepa_rels])
+    assert [p.strategy for p in mixed_plans] == ["shared_prefix", "single", "folded_batch"]
+
+    with pytest.raises(ValueError, match="at least one"):
+        plan_execution([])
 
 
 def test_visibility_attention_mask_known_answer_matrices() -> None:

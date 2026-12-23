@@ -22,6 +22,12 @@ from typing import Any
 import torch
 
 VALID_VISIBILITIES: tuple[str, ...] = ("full", "isolated", "causal")
+VALID_EXECUTION_STRATEGIES: tuple[str, ...] = (
+    "shared_prefix",
+    "folded_batch",
+    "joint",
+    "single",
+)
 
 
 def _validate_indices(name: str, tensor: torch.Tensor | None) -> None:
@@ -47,6 +53,13 @@ class PredictionRelation:
         group: Optional grouping tag for batching compatible relations or defining statistical axes.
         visibility: Visibility constraint between tokens/targets: `"full"`, `"isolated"`, or `"causal"`.
         stop_gradient_target: Whether gradients stop at the target representation (default True).
+        context_reads_target: Whether context/source tokens attend to target tokens. Defaults to
+            `True` for `visibility="full"` and `False` for `"isolated"` / `"causal"`. Must be
+            `True` for `"full"` and `False` for `"causal"`; `"isolated"` allows both
+            (`False` for prefix-isolated shared-prefix execution, `True` for bidirectional
+            per-block I-JEPA).
+        stat_axes: Optional non-empty tuple of unique tensor axes along which samples share
+            statistics (e.g. `(0,)` for per-view/per-step stats, `(0, 1)` for pooled windows).
     """
 
     name: str
@@ -58,6 +71,8 @@ class PredictionRelation:
     group: str | None = None
     visibility: str = "full"
     stop_gradient_target: bool = True
+    context_reads_target: bool | None = None
+    stat_axes: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         for field_name in ("name", "source", "target"):
@@ -68,6 +83,29 @@ class PredictionRelation:
             raise ValueError(
                 f"Unknown visibility={self.visibility!r}; expected one of {VALID_VISIBILITIES}."
             )
+        if self.context_reads_target is None:
+            object.__setattr__(self, "context_reads_target", self.visibility == "full")
+        else:
+            if not isinstance(self.context_reads_target, bool):
+                raise TypeError(
+                    "context_reads_target must be a bool or None, "
+                    f"got {type(self.context_reads_target).__name__}."
+                )
+            if self.visibility == "full" and not self.context_reads_target:
+                raise ValueError("visibility='full' requires context_reads_target=True.")
+            if self.visibility == "causal" and self.context_reads_target:
+                raise ValueError("visibility='causal' requires context_reads_target=False.")
+        if self.stat_axes is not None:
+            if not isinstance(self.stat_axes, tuple):
+                raise TypeError(
+                    f"stat_axes must be a tuple of ints or None, got {type(self.stat_axes).__name__}."
+                )
+            if not self.stat_axes:
+                raise ValueError("stat_axes must be a non-empty tuple of unique ints.")
+            if any(not isinstance(ax, int) or isinstance(ax, bool) for ax in self.stat_axes):
+                raise TypeError(f"stat_axes entries must be ints, got {self.stat_axes!r}.")
+            if len(set(self.stat_axes)) != len(self.stat_axes):
+                raise ValueError(f"stat_axes entries must be unique, got {self.stat_axes!r}.")
         _validate_indices("source_indices", self.source_indices)
         _validate_indices("target_indices", self.target_indices)
 
@@ -115,9 +153,10 @@ class PredictionGraph:
         """Group candidate relations that share structure and tensor shapes.
 
         Relations fall in the same candidate group when they share `(source, target, group,
-        visibility, stop_gradient_target)` and matching shapes for `source_indices`,
-        `target_indices`, and `condition`. Order of first appearance is preserved. Matching shapes
-        alone do not establish that a prefix can be shared or that batching preserves semantics.
+        visibility, context_reads_target, stop_gradient_target, stat_axes)` and matching shapes
+        for `source_indices`, `target_indices`, and `condition`. Order of first appearance is
+        preserved. Matching shapes alone do not establish that a prefix can be shared or that
+        batching preserves semantics.
         """
         buckets: dict[tuple[Any, ...], list[PredictionRelation]] = {}
         for rel in self.relations:
@@ -126,13 +165,126 @@ class PredictionGraph:
                 rel.target,
                 rel.group,
                 rel.visibility,
+                rel.context_reads_target,
                 rel.stop_gradient_target,
+                rel.stat_axes,
                 _tensor_shape_key(rel.source_indices),
                 _tensor_shape_key(rel.target_indices),
                 _tensor_shape_key(rel.condition),
             )
             buckets.setdefault(key, []).append(rel)
         return [tuple(items) for items in buckets.values()]
+
+
+@dataclass(frozen=True)
+class ExecutionPlan:
+    """Legal execution strategy derived purely from a compatible group of `PredictionRelation`s.
+
+    Attributes:
+        relations: Grouped relations sharing structure and shapes.
+        strategy: One of `"shared_prefix"`, `"folded_batch"`, `"joint"`, or `"single"`.
+        visibility: Visibility constraint shared by `relations`.
+        context_reads_target: Whether context tokens attend to target tokens.
+        can_share_prefix: True iff prefix states are identical across all `K > 1` branches and
+            may be computed once per layer.
+        can_skip_final_prefix_mlp: True iff a distinct prefix is discarded after final-layer
+            branch attention, making the final prefix MLP dead compute.
+        causal_prefix: True iff prefix self-attention is causal.
+        causal_branches: True iff branch self-attention is causal.
+        stop_gradient_target: Target gradient rule shared by `relations`.
+        stat_axes: Optional statistical reduction axes shared by `relations`.
+    """
+
+    relations: tuple[PredictionRelation, ...]
+    strategy: str
+    visibility: str
+    context_reads_target: bool
+    can_share_prefix: bool
+    can_skip_final_prefix_mlp: bool
+    causal_prefix: bool
+    causal_branches: bool
+    stop_gradient_target: bool
+    stat_axes: tuple[int, ...] | None
+
+    def __post_init__(self) -> None:
+        if self.strategy not in VALID_EXECUTION_STRATEGIES:
+            raise ValueError(
+                f"Unknown strategy={self.strategy!r}; expected one of {VALID_EXECUTION_STRATEGIES}."
+            )
+        if self.visibility not in VALID_VISIBILITIES:
+            raise ValueError(
+                f"Unknown visibility={self.visibility!r}; expected one of {VALID_VISIBILITIES}."
+            )
+
+
+def plan_execution(
+    graph_or_relations: PredictionGraph | Sequence[PredictionRelation],
+) -> list[ExecutionPlan]:
+    """Derive legal execution plans from a `PredictionGraph` or sequence of `PredictionRelation`s.
+
+    Performs pure semantic analysis with zero runtime tensor comparisons:
+    - Groups compatible relations via `PredictionGraph.batch_groups()`.
+    - Enables `"shared_prefix"` only when `len(group) > 1`, `visibility in ("isolated", "causal")`,
+      `not context_reads_target`, and every relation references the same `source_indices` object
+      (including all `None` for a shared whole source node).
+    - Falls back to `"folded_batch"` when `len(group) > 1` shapes match but prefix cannot be shared
+      (e.g. `context_reads_target=True` in bidirectional per-block I-JEPA, or distinct
+      `source_indices` tensors).
+    - Emits `"joint"` for `visibility="full"` when `len(group) == 1` or `source_indices` is shared,
+      and `"single"` for singleton non-full groups.
+
+    Args:
+        graph_or_relations: `PredictionGraph` or non-empty sequence of `PredictionRelation`s.
+
+    Returns:
+        Ordered list of `ExecutionPlan` objects, one per batch group.
+    """
+    graph = (
+        graph_or_relations
+        if isinstance(graph_or_relations, PredictionGraph)
+        else PredictionGraph(tuple(graph_or_relations))
+    )
+    plans: list[ExecutionPlan] = []
+    for group in graph.batch_groups():
+        first = group[0]
+        vis = first.visibility
+        ctx_reads_tgt = bool(first.context_reads_target)
+        # Identity check avoids GPU sync and runtime tensor comparison (see AGENTS.md).
+        same_source_indices = all(r.source_indices is first.source_indices for r in group)
+        has_separate_prefix = (
+            first.source != first.target
+            or first.source_indices is not None
+            or first.target_indices is not None
+        )
+        can_share_prefix = (
+            len(group) > 1
+            and vis in ("isolated", "causal")
+            and not ctx_reads_tgt
+            and same_source_indices
+        )
+        if can_share_prefix:
+            strategy = "shared_prefix"
+        elif vis == "full":
+            strategy = "joint" if (len(group) == 1 or same_source_indices) else "folded_batch"
+        elif len(group) > 1:
+            strategy = "folded_batch"
+        else:
+            strategy = "single"
+        plans.append(
+            ExecutionPlan(
+                relations=group,
+                strategy=strategy,
+                visibility=vis,
+                context_reads_target=ctx_reads_tgt,
+                can_share_prefix=can_share_prefix,
+                can_skip_final_prefix_mlp=has_separate_prefix,
+                causal_prefix=vis == "causal",
+                causal_branches=vis == "causal",
+                stop_gradient_target=first.stop_gradient_target,
+                stat_axes=first.stat_axes,
+            )
+        )
+    return plans
 
 
 def visibility_attention_mask(

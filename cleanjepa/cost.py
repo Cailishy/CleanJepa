@@ -6,6 +6,9 @@ Helps answer "What limits throughput or batch size?" without hidden hooks or tra
 - `estimate_transformer_cost`: closed-form FLOPs and activation memory model for Transformer
   encoders and predictors as a function of batch size, sequence length, width, depth, and group
   count `K`.
+- `estimate_branch_attention_cost` & `estimate_plan_cost`: relation-aware FLOPs and activation
+  memory comparison across `"loop"`, `"folded_batch"`, `"packed_masked"`, and `"shared_prefix"`
+  branch execution strategies.
 """
 
 from __future__ import annotations
@@ -18,6 +21,14 @@ from dataclasses import dataclass
 import torch
 
 from cleanjepa.accel import synchronize
+from cleanjepa.relations import ExecutionPlan
+
+VALID_COST_STRATEGIES: tuple[str, ...] = (
+    "loop",
+    "folded_batch",
+    "packed_masked",
+    "shared_prefix",
+)
 
 
 @dataclass(frozen=True)
@@ -167,4 +178,154 @@ def estimate_transformer_cost(
         train_step_flops=3.0 * fwd,
         attn_flops_share=attn_flops / layer_flops,
         activation_bytes=act_bytes,
+    )
+
+
+def estimate_branch_attention_cost(
+    batch_size: int,
+    prefix_len: int,
+    branch_len: int,
+    num_branches: int,
+    dim: int,
+    depth: int,
+    *,
+    strategy: str,
+    causal: bool = False,
+    skip_final_prefix_mlp: bool = False,
+    mlp_ratio: float = 4.0,
+    bytes_per_elem: int = 2,
+) -> TransformerCost:
+    """Estimate Transformer FLOPs and activation memory for multi-branch prediction strategies.
+
+    Compares four execution strategies for a shared prefix of length `C = prefix_len` and
+    `K = num_branches` branches of length `M = branch_len`:
+    - `"loop"` / `"folded_batch"`: `K * (C + M)` tokens/layer, `K * (C + M)^2` attention pairs
+      (halved to `0.5 * K * (C + M)^2` when `causal=True`). When `skip_final_prefix_mlp=True`,
+      subtracts `K * C` final-layer prefix MLP tokens.
+    - `"packed_masked"`: dense single-sequence SDPA on `C + K * M` tokens with a custom boolean
+      mask, paying `(C + K * M)^2` attention pairs (explicitly including wasted `K(K-1)M^2`
+      cross-branch tiles and `K * C * M` upper-right tiles).
+    - `"shared_prefix"`: two-phase split attention on `C + K * M` projection/MLP tokens with
+      `C^2 + K * (C * M + M^2)` attention pairs (`0.5 * C^2 + K * (C * M + 0.5 * M^2)` when
+      `causal=True`, halving only the triangular self-attention blocks).
+
+    When `skip_final_prefix_mlp=True`, subtracts `K * C` (`"loop"`/`"folded_batch"`) or `C`
+    (`"packed_masked"`/`"shared_prefix"`) final-layer prefix MLP FLOPs and saved MLP activations.
+
+    Args:
+        batch_size: Batch size `B >= 1`.
+        prefix_len: Prefix token length `C >= 0`.
+        branch_len: Target/branch token length `M >= 1` per branch.
+        num_branches: Number of branches `K >= 1`.
+        dim: Hidden dimension `D >= 1`.
+        depth: Number of Transformer blocks `>= 1`.
+        strategy: One of `"loop"`, `"folded_batch"`, `"packed_masked"`, `"shared_prefix"`.
+        causal: Whether prefix and branch self-attention are causal triangles (default `False`).
+        skip_final_prefix_mlp: Whether the final layer skips dead prefix MLP tokens.
+        mlp_ratio: MLP expansion factor (default `4.0`).
+        bytes_per_elem: Bytes per activation element (`2` for BF16/FP16, `4` for FP32).
+
+    Returns:
+        `TransformerCost(forward_flops, train_step_flops, attn_flops_share, activation_bytes)`.
+    """
+    if strategy not in VALID_COST_STRATEGIES:
+        raise ValueError(
+            f"Unknown strategy={strategy!r}; expected one of {VALID_COST_STRATEGIES}."
+        )
+    if prefix_len < 0:
+        raise ValueError(f"prefix_len must be >= 0, got {prefix_len}.")
+    if min(batch_size, branch_len, num_branches, dim, depth, bytes_per_elem) < 1:
+        raise ValueError(
+            "batch_size, branch_len, num_branches, dim, depth, and bytes_per_elem must be >= 1."
+        )
+    if mlp_ratio <= 0:
+        raise ValueError(f"mlp_ratio must be > 0, got {mlp_ratio}.")
+
+    B = float(batch_size)
+    C = float(prefix_len)
+    M = float(branch_len)
+    K = float(num_branches)
+    D = float(dim)
+    layers = float(depth)
+    ratio = float(mlp_ratio)
+
+    if strategy in ("loop", "folded_batch"):
+        tokens_per_layer_int = num_branches * (prefix_len + branch_len)
+        prefix_copies = num_branches
+        attn_pairs = K * (C + M) * (C + M)
+        if causal:
+            attn_pairs *= 0.5
+    elif strategy == "packed_masked":
+        tokens_per_layer_int = prefix_len + num_branches * branch_len
+        prefix_copies = 1
+        attn_pairs = (C + K * M) * (C + K * M)
+    else:
+        tokens_per_layer_int = prefix_len + num_branches * branch_len
+        prefix_copies = 1
+        if causal:
+            attn_pairs = 0.5 * C * C + K * (C * M + 0.5 * M * M)
+        else:
+            attn_pairs = C * C + K * (C * M + M * M)
+
+    tokens_per_layer = float(tokens_per_layer_int)
+    proj_flops = 8.0 * B * tokens_per_layer * D * D * layers
+    attn_flops = 4.0 * B * attn_pairs * D * layers
+    skipped_prefix_tokens = float(prefix_copies * prefix_len) if skip_final_prefix_mlp else 0.0
+    mlp_tokens_total = tokens_per_layer * layers - skipped_prefix_tokens
+    mlp_flops = 4.0 * ratio * B * mlp_tokens_total * D * D
+    fwd = proj_flops + attn_flops + mlp_flops
+
+    elems_per_token_per_layer = int(round((7.0 + ratio) * dim))
+    mlp_elems_per_token = int(round((1.0 + ratio) * dim))
+    act_elems = batch_size * tokens_per_layer_int * depth * elems_per_token_per_layer
+    if skip_final_prefix_mlp:
+        act_elems -= batch_size * prefix_copies * prefix_len * mlp_elems_per_token
+    act_bytes = int(act_elems * bytes_per_elem)
+
+    return TransformerCost(
+        forward_flops=fwd,
+        train_step_flops=3.0 * fwd,
+        attn_flops_share=attn_flops / fwd,
+        activation_bytes=act_bytes,
+    )
+
+
+def estimate_plan_cost(
+    plan: ExecutionPlan,
+    *,
+    batch_size: int,
+    prefix_len: int,
+    branch_len: int,
+    dim: int,
+    depth: int,
+    mlp_ratio: float = 4.0,
+    bytes_per_elem: int = 2,
+) -> TransformerCost:
+    """Estimate Transformer cost directly from an `ExecutionPlan` without restating flags.
+
+    Maps `plan.strategy`, `len(plan.relations)`, `plan.causal_prefix`, and
+    `plan.can_skip_final_prefix_mlp` to `estimate_branch_attention_cost`.
+    """
+    if not isinstance(plan, ExecutionPlan):
+        raise TypeError(f"Expected ExecutionPlan, got {type(plan).__name__}.")
+    if plan.strategy == "shared_prefix":
+        cost_strategy = "shared_prefix"
+    elif plan.strategy == "folded_batch":
+        cost_strategy = "folded_batch"
+    elif plan.strategy == "joint":
+        cost_strategy = "packed_masked"
+    else:
+        cost_strategy = "folded_batch" if plan.context_reads_target else "shared_prefix"
+    return estimate_branch_attention_cost(
+        batch_size=batch_size,
+        prefix_len=prefix_len,
+        branch_len=branch_len,
+        num_branches=len(plan.relations),
+        dim=dim,
+        depth=depth,
+        strategy=cost_strategy,
+        causal=plan.causal_prefix,
+        skip_final_prefix_mlp=plan.can_skip_final_prefix_mlp,
+        mlp_ratio=mlp_ratio,
+        bytes_per_elem=bytes_per_elem,
     )
