@@ -94,7 +94,20 @@ class LeWAMPlanner:
                 z_goal = self.model.encode_pixels(goal_pixels)[:, -1]  # (B, z)
                 if history_pad is None:
                     history_pad = torch.zeros(B, history.shape[1], dtype=torch.bool, device=history.device)
-            plan = self._gradient_plan(history, history_pad.to(history.device), z_goal,
+                else:
+                    history_pad = history_pad.to(history.device)
+                model_hist = getattr(self.model, "history_len", history.shape[1])
+                if history.shape[1] > model_hist:
+                    raise ValueError(
+                        f"init_pixels has {history.shape[1]} frames, exceeding history_len={model_hist}"
+                    )
+                if history.shape[1] < model_hist:
+                    pad_n = model_hist - history.shape[1]
+                    history = torch.cat([history[:, :1].expand(B, pad_n, -1), history], dim=1)
+                    history_pad = torch.cat(
+                        [torch.ones(B, pad_n, dtype=torch.bool, device=history.device), history_pad], dim=1
+                    )
+            plan = self._gradient_plan(history, history_pad, z_goal,
                                        None if steps_to_goal is None else steps_to_goal.to(history.device).float())  # fmt: skip
         return plan.reshape(B, plan.shape[1], -1)
 
@@ -135,8 +148,8 @@ class LeWAMPlanner:
     @torch.no_grad()
     def _policy_rollouts(
         self, history: torch.Tensor, pad: torch.Tensor, z_goal: torch.Tensor, steps_to_goal: torch.Tensor | None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Imagine one policy plan per row: (rows, T, frameskip, A) actions and (rows, T, z) latents."""
+    ) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor | None]]:
+        """Imagine one policy plan per row: (rows, T, frameskip, A) actions, (rows, T, z) latents, and state noise."""
         model, fs, rows = self.model, self.model.frameskip, history.shape[0]
         # Noise for every step of a full-horizon plan is drawn up front, so the generator advances the
         # same however many steps are imagined.
@@ -154,11 +167,11 @@ class LeWAMPlanner:
             actions.append(chunk)
             latents.append(latent[:, 0])
             history, pad = self._slide(history, pad, latent)
-        return torch.stack(actions, 1), torch.stack(latents, 1)
+        return torch.stack(actions, 1), torch.stack(latents, 1), [s for _, s in noise]
 
     def _dynamics_cost(
         self, history: torch.Tensor, pad: torch.Tensor, z_goal: torch.Tensor, steps_to_goal: torch.Tensor | None,
-        plan: torch.Tensor, state_noise: list[torch.Tensor],
+        plan: torch.Tensor, state_noise: list[torch.Tensor | None],
     ) -> torch.Tensor:
         """(rows,) goal cost of (rows, T, frameskip, A) plans, differentiable in the plans."""
         latents = []
@@ -180,15 +193,16 @@ class LeWAMPlanner:
 
         history_k, pad_k, goal_k, steps_k = rep(history), rep(pad), rep(z_goal), rep(steps_to_goal)
         with torch.no_grad():
-            proposals, latents = self._policy_rollouts(history_k, pad_k, goal_k, steps_k)
+            proposals, latents, state_noise = self._policy_rollouts(history_k, pad_k, goal_k, steps_k)
             cost = self._cost(latents, goal_k, steps_k)  # (B * K,)
         if self.grad_steps <= 0:
             cheapest = cost.view(B, K).argmin(1)
             return proposals.view(B, K, *proposals.shape[1:])[rows, cheapest]
 
-        state_noise = [self.model.sample_state_noise(B * K, history.device, self.generator) for _ in range(self.horizon)]
-        best_plan, best_cost = proposals.clone(), cost.clone()
-        plan = proposals.clone().requires_grad_(True)
+        init_plan = proposals.clamp(-self.action_clip, self.action_clip) if self.action_clip > 0 else proposals
+        best_plan = init_plan.clone()
+        best_cost = torch.full_like(cost, float("inf"))
+        plan = init_plan.clone().requires_grad_(True)
         optimizer = torch.optim.Adam([plan], lr=self.lr)
         with torch.enable_grad():
             for iteration in range(self.grad_steps + 1):
@@ -205,7 +219,10 @@ class LeWAMPlanner:
                 # Gradients only for the plan: the model's parameters keep no .grad.
                 (plan.grad,) = torch.autograd.grad(loss, [plan])
                 if self.grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_([plan], self.grad_clip)
+                    # Clip each proposal independently so batch size and K never rescale step sizes.
+                    norm = plan.grad.flatten(1).norm(dim=1).clamp_min(1e-6)
+                    scale = (self.grad_clip / norm).clamp_max(1.0)
+                    plan.grad.mul_(scale.view(-1, *([1] * (plan.grad.ndim - 1))))
                 optimizer.step()
                 if self.action_clip > 0:
                     with torch.no_grad():

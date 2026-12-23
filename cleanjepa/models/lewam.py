@@ -362,6 +362,14 @@ class LeWAM(nn.Module):
             predictions for MSE heads.
         """
         B, d, device = z_history.shape[0], self.d_model, z_history.device
+        if z_history.shape[1] != self.history_len:
+            raise ValueError(
+                f"z_history has {z_history.shape[1]} frame(s), expected history_len={self.history_len}"
+            )
+        if history_pad.shape != (B, self.history_len):
+            raise ValueError(
+                f"history_pad must have shape {(B, self.history_len)}, got {tuple(history_pad.shape)}"
+            )
         state_type, action_type = self.state_type.weight, self.action_type.weight
         hist = self.hist_proj(z_history) + self.hist_pos_embed + state_type[0]
         if self.state_head == "mse":
@@ -556,13 +564,27 @@ class LeWAM(nn.Module):
             (B, H + K, z_dim): the history followed by K predicted latents.
         """
         B, H = init_emb.shape[:2]
-        history, pad = init_emb, torch.zeros(B, H, dtype=torch.bool, device=init_emb.device)
+        if H > self.history_len:
+            raise ValueError(f"init_emb has {H} frames, exceeding history_len={self.history_len}")
+        pad_n = self.history_len - H
+        if pad_n > 0:
+            history = torch.cat([init_emb[:, :1].expand(B, pad_n, -1), init_emb], dim=1)
+            pad = torch.cat(
+                [
+                    torch.ones(B, pad_n, dtype=torch.bool, device=init_emb.device),
+                    torch.zeros(B, H, dtype=torch.bool, device=init_emb.device),
+                ],
+                dim=1,
+            )
+        else:
+            history, pad = init_emb, torch.zeros(B, H, dtype=torch.bool, device=init_emb.device)
         out = [init_emb]
         for k in range(action_seq.shape[1] - (H - 1)):
             step_actions = action_seq[:, H - 1 + k].reshape(B, self.frameskip, self.action_raw_dim)
             next_latent = self.predict_states(history, pad, step_actions)[:, :1]  # (B, 1, z_dim)
             out.append(next_latent)
             history = torch.cat([history[:, 1:], next_latent], dim=1)
+            pad = torch.cat([pad[:, 1:], torch.zeros(B, 1, dtype=torch.bool, device=init_emb.device)], dim=1)
         return torch.cat(out, dim=1)
 
     def goal_cost(self, pred_emb: torch.Tensor, goal_emb: torch.Tensor) -> torch.Tensor:

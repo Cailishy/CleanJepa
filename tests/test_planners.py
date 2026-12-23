@@ -599,6 +599,72 @@ def test_lewam_planner_refuses_terminal_goals_and_models_without_dynamics():
         LeWAMPlanner(model)
 
 
+def test_lewam_history_validation_left_padding_and_refinement_clipping():
+    from cleanjepa import LeWAM, LeWAMPlanner, ViTEncoder
+
+    torch.manual_seed(0)
+    enc = ViTEncoder(img_size=16, patch_size=8, embed_dim=16, depth=1, heads=2, mlp_ratio=2.0)
+    lewam = LeWAM(
+        encoder=enc, action_dim=2, frameskip=1, z_dim=16, proj_hidden=32,
+        d_model=16, n_heads=2, depth=1, history_len=2, num_states_pred=2, num_actions_pred=2,
+    ).eval()
+
+    # forward_mot rejects wrong history length or pad shape instead of broadcasting.
+    z1 = lewam.encode_pixels(torch.randn(2, 1, 3, 16, 16))
+    with pytest.raises(ValueError, match="history_len=2"):
+        lewam.predict_states(z1, torch.zeros(2, 2, dtype=torch.bool), torch.zeros(2, 2, 2))
+    z2 = lewam.encode_pixels(torch.randn(2, 2, 3, 16, 16))
+    with pytest.raises(ValueError, match="history_pad"):
+        lewam.predict_states(z2, torch.zeros(2, 1, dtype=torch.bool), torch.zeros(2, 2, 2))
+
+    # Shorter history (H=1 for history_len=2) left-pads with pad=[True, False] in both plan and rollout.
+    px1 = torch.randn(1, 1, 3, 16, 16)
+    goal = torch.randn(1, 1, 3, 16, 16)
+    pad_explicit = torch.tensor([[True, False]])
+    p_short = LeWAMPlanner(
+        lewam, horizon=2, num_proposals=3, grad_steps=1, lr=0.05, generator=torch.Generator().manual_seed(4)
+    ).plan(px1, goal)
+    p_padded = LeWAMPlanner(
+        lewam, horizon=2, num_proposals=3, grad_steps=1, lr=0.05, generator=torch.Generator().manual_seed(4)
+    ).plan(px1.expand(-1, 2, -1, -1, -1), goal, history_pad=pad_explicit)
+    assert torch.equal(p_short, p_padded)
+
+    roll_h1 = lewam.rollout(lewam.encode_pixels(px1), torch.randn(1, 2, 2))
+    assert roll_h1.shape == (1, 3, 16)
+    with pytest.raises(ValueError, match="history_len=2"):
+        LeWAMPlanner(lewam, horizon=1, num_proposals=1, grad_steps=0).plan(
+            px1.expand(-1, 3, -1, -1, -1), goal
+        )
+
+    # action_clip bounds the returned plan even at lr=0 when proposals exceed the clip bound.
+    with torch.no_grad():
+        for mod in lewam.action_out.modules():
+            if isinstance(mod, torch.nn.Linear) and mod.bias is not None:
+                mod.bias.fill_(5.0)
+    clipped = LeWAMPlanner(
+        lewam, horizon=2, num_proposals=4, grad_steps=1, lr=0.0, action_clip=0.5,
+        generator=torch.Generator().manual_seed(0),
+    ).plan(px1.expand(-1, 2, -1, -1, -1), goal)
+    assert float(clipped.abs().max()) <= 0.5 + 1e-6
+
+    # Per-proposal grad_clip: batching B=2 tasks matches independent B=1 runs exactly.
+    class _FixedProposalLeWAM(_AdditiveLeWAM):
+        def sample_action_noise(self, batch_size, device, generator=None):
+            return torch.zeros(batch_size, self.num_actions_pred, 2, device=device)
+
+    add_m = _FixedProposalLeWAM()
+    s0, g0 = torch.tensor([[[0.0, 0.0]]]), torch.tensor([[[10.0, 0.0]]])
+    s1, g1 = torch.tensor([[[0.0, 0.0]]]), torch.tensor([[[0.0, 5.0]]])
+    kw = dict(horizon=1, num_proposals=1, grad_steps=3, lr=0.1, grad_clip=0.5, action_clip=0.0)
+    batched = LeWAMPlanner(add_m, **kw).plan(
+        _pixels(torch.cat([s0, s1], dim=0)), _pixels(torch.cat([g0, g1], dim=0))
+    )
+    single0 = LeWAMPlanner(add_m, **kw).plan(_pixels(s0), _pixels(g0))
+    single1 = LeWAMPlanner(add_m, **kw).plan(_pixels(s1), _pixels(g1))
+    torch.testing.assert_close(batched[:1], single0, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(batched[1:], single1, rtol=1e-6, atol=1e-6)
+
+
 class _AdditiveIntactModel(torch.nn.Module):
     """World model stand-in with exact dynamics z' = z + a (A = D = 2), whose actor's mean action is
     its intent. It records the previous action the actor sees at each call."""
