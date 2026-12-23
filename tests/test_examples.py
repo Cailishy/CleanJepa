@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import importlib.util
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
+from torch import nn
+
+import cleanjepa as cj
+from cleanjepa.models.vit import TransformerBlock
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
 
@@ -226,41 +232,147 @@ def test_set_friction_env_ids_only_updates_reset_envs() -> None:
     )
 
 
-def test_v2_express_three_reference_workloads(monkeypatch: pytest.MonkeyPatch) -> None:
-    """CleanJepa 2.0 Milestone 1 reference workloads pass visibility and equivalence checks on CPU."""
-    mod = _load_example_module("v2_express/workloads")
-
-    targets = []
-    loss = mod.F.smooth_l1_loss
-
-    def record(pred, target):
-        targets.append(target)
-        return loss(pred, target)
-
-    monkeypatch.setattr(mod.F, "smooth_l1_loss", record)
+def test_v2_express_masked_demo(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Masked showcase: EMA re-encode, patch/block isolation, leaks, and shared-prefix parity."""
+    mod = _load_example_module("v2_express/masked/demo")
+    targets: list[torch.Tensor] = []
+    orig = mod.F.smooth_l1_loss
+    monkeypatch.setattr(mod.F, "smooth_l1_loss", lambda p, t: (targets.append(t), orig(p, t))[1])
     out = mod.main(["--device", "cpu", "--steps", "2"])
-    assert not torch.equal(targets[-1], targets[-2])
-    assert out["masked"]["plan_strategy"] == "shared_prefix"
-    assert out["masked"]["loop_vs_packed_equiv"] is True
-    assert out["masked"]["isolated_visibility_passed"] is True
-    assert out["masked"]["joint_leak_detected"] is True
-    assert out["multiview"]["view_isolation_passed"] is True
-    assert out["multiview"]["pooled_bn_leak_detected"] is True
-    assert out["action"]["causal_visibility_passed"] is True
-    assert out["action"]["bidirectional_leak_detected"] is True
-    assert out["action"]["branch_prefix_match"] is True
-    assert out["action"]["branch_future_diverged"] is True
-    assert out["action"]["shared_prefix_branch_equiv"] is True
+    monkeypatch.undo()
+    assert len(targets) == 2 and not torch.equal(targets[0], targets[1]) and not targets[-1].requires_grad
+    assert mod.PatchEncoder.__module__ == mod.__name__ and mod.PreNormBlock.__module__ == mod.__name__
+    assert out["plan_strategy"] == "shared_prefix" and out["target_var"] > 0.0
+    assert out["r2"] == pytest.approx(1.0 - out["nmse"], abs=1e-5) and torch.isfinite(torch.tensor(out["final_loss"]))
+    with pytest.raises(SystemExit):
+        mod.main(["--device", "cpu", "--steps", "0"])
 
-    custom = out["custom_unknown_jepa"]
-    assert custom["plan_strategy"] == "shared_prefix"
-    assert custom["can_share_prefix"] is True
-    assert custom["loop_vs_planned_equiv"] is True
-    assert custom["isolated_visibility_passed"] is True
-    assert custom["joint_leak_detected"] is True
-    assert custom["plan_forward_mflops"] > 0.0
-    assert custom["target_var"] > 0.0
-    assert custom["r2"] == pytest.approx(1.0 - custom["nmse"], abs=1e-5)
+    torch.manual_seed(0)
+    B, Mc, K, Mb, D = 4, 6, 3, 3, 32
+    enc, pred_net = mod.PatchEncoder(dim=D), mod.BlockPredictor(16, dim=D)
+    teacher, images = cj.EMAEncoder(enc), torch.randn(B, 3, 16, 16)
+    ctx_idx = torch.arange(Mc).unsqueeze(0).expand(B, -1)
+    tgt_blocks = torch.arange(Mc, Mc + K * Mb).reshape(1, K, Mb).expand(B, -1, -1)
+    img_pert = images.clone()
+    img_pert[:, :, 8:] = torch.randn_like(images[:, :, 8:])
+    assert cj.check_visibility(lambda x: cj.gather_tokens(enc(x), ctx_idx), (images,), (img_pert,), grad_input_index=0).passed
+    graph = mod.build_masked_graph(ctx_idx, tgt_blocks)
+    (plan,) = cj.plan_execution(graph)
+    assert plan.strategy == "shared_prefix" and plan.can_share_prefix
+    nodes, inputs = {"context": enc, "teacher": teacher}, {"context": images, "teacher": images}
+    mask = cj.visibility_attention_mask(Mc, Mb, visibility=plan.visibility)
+    def _enc() -> tuple[torch.Tensor, torch.Tensor]:
+        mat = cj.encode_once_and_gather(nodes, inputs, graph)
+        return mat["block_0"][0], torch.stack([mat[r.name][1] for r in plan.relations], dim=1)
+    def _loop() -> tuple[torch.Tensor, torch.Tensor]:
+        ctx, tgt = _enc()
+        pos = pred_net.pos.expand(B, -1, -1)
+        pref, outs = ctx + cj.gather_tokens(pos, ctx_idx), []
+        for k in range(K):
+            x = torch.cat([pref, pred_net.mask_token + cj.gather_tokens(pos, tgt_blocks[:, k])], 1)
+            for blk in pred_net.blocks:
+                x = blk(x, attn_mask=mask)
+            outs.append(pred_net.out_norm(x[:, Mc:]))
+        pred = torch.stack(outs, dim=1)
+        return pred, F.smooth_l1_loss(pred, tgt)
+    def _planned() -> tuple[torch.Tensor, torch.Tensor]:
+        ctx, tgt = _enc()
+        pred = pred_net(ctx, ctx_idx, tgt_blocks, plan=plan)
+        return pred, F.smooth_l1_loss(pred, tgt)
+    assert cj.check_step_equivalence(_loop, _planned, [*enc.parameters(), *pred_net.parameters()]).passed
+    ctx_p = cj.gather_tokens(enc(images), ctx_idx).detach()
+    pert = tgt_blocks.clone()
+    pert[:, 1] = tgt_blocks[:, 2].flip(1)
+    def _vis(fn) -> bool:
+        return cj.check_visibility(fn, (ctx_p, tgt_blocks), (ctx_p, pert), grad_input_index=0).passed
+    assert _vis(lambda c, b: pred_net(c, ctx_idx, b, plan=plan)[:, 0])
+    assert not _vis(lambda c, b: pred_net(c, ctx_idx, b, visibility="full")[:, 0])
+    bn = nn.BatchNorm1d(D)
+    assert not _vis(lambda c, b: bn(pred_net(c, ctx_idx, b, plan=plan).reshape(-1, D)).reshape(B, K, Mb, D)[:, 0])
+
+
+def test_v2_express_multiview_demo() -> None:
+    """Multi-view showcase: view/stat-axes isolation, pooled leaks, and differentiable mean."""
+    mod = _load_example_module("v2_express/multiview/demo")
+    out = mod.main(["--device", "cpu", "--steps", "2"])
+    assert mod.ViewEncoder.__module__ == mod.__name__
+    assert out["num_global"] < out["num_views"] and out["stat_axes"] == [0]
+    assert out["emb_std"] > 0.0 and out["eff_rank"] > 1.0 and torch.isfinite(torch.tensor(out["final_loss"]))
+    with pytest.raises(SystemExit):
+        mod.main(["--device", "cpu", "--steps", "0"])
+
+    torch.manual_seed(1)
+    B, V, Vg, in_dim, D = 8, 4, 2, 16, 24
+    views = torch.randn(B, V, in_dim)
+    pert = views.clone()
+    pert[:, 1] = torch.randn_like(views[:, 1])
+    enc = mod.ViewEncoder(in_dim, D)
+    rel = mod.build_multiview_relation(B, V, Vg, torch.device("cpu"))
+    assert rel.stat_axes == (0,) and not rel.stop_gradient_target
+    bn_enc = nn.Sequential(nn.Linear(in_dim, D), nn.BatchNorm1d(D), nn.GELU(), nn.Linear(D, D))
+    def _vis(fn) -> bool:
+        return cj.check_visibility(fn, (views,), (pert,), grad_input_index=0).passed
+    def _gvar(g: torch.Tensor) -> torch.Tensor:
+        return g.var(dim=0, unbiased=False)
+    assert _vis(lambda x: enc(x)[:, 0])
+    assert not _vis(lambda x: bn_enc(x.reshape(B * V, in_dim)).reshape(B, V, D)[:, 0])
+    assert _vis(lambda x: cj.reduce_stat_axes(enc(x), rel.stat_axes, _gvar)[0])
+    assert not _vis(lambda x: cj.reduce_stat_axes(enc(x), (0, 1), _gvar)[0])
+    def _anchor(r: cj.PredictionRelation) -> tuple[torch.Tensor, torch.Tensor]:
+        z_all, z_g = cj.encode_once_and_gather({"views": enc}, {"views": views}, [r])[r.name]
+        return z_all, (z_all - z_g.mean(dim=1, keepdim=True)).square().mean()
+    det = replace(rel, stop_gradient_target=True)
+    assert not cj.check_step_equivalence(lambda: _anchor(rel), lambda: _anchor(det), list(enc.parameters())).passed
+
+
+def test_v2_express_action_demo() -> None:
+    """Action showcase: causal/BN/stop-grad controls and independent causal loop parity."""
+    mod = _load_example_module("v2_express/action/demo")
+    out = mod.main(["--device", "cpu", "--steps", "2"])
+    assert mod.ActionDynamics.__module__ == mod.__name__
+    assert out["plan_strategy"] == "shared_prefix" and out["branch_max_diff"] > 1e-4
+    assert torch.isfinite(torch.tensor(out["final_loss"]))
+    with pytest.raises(SystemExit):
+        mod.main(["--device", "cpu", "--steps", "0"])
+
+    torch.manual_seed(2)
+    B, T, P, obs_dim, act_dim, D = 4, 5, 2, 16, 4, 24
+    model = mod.ActionDynamics(obs_dim, act_dim, D, max_steps=T - 1, depth=2)
+    assert all(isinstance(b, TransformerBlock) for b in model.blocks)
+    obs, act_a = torch.randn(B, T, obs_dim), torch.randn(B, T - 1, act_dim)
+    obs_pert, act_b = obs.clone(), act_a.clone()
+    obs_pert[:, P:], act_b[:, P:] = torch.randn_like(obs[:, P:]), torch.randn_like(act_b[:, P:])
+    (plan,) = cj.plan_execution(mod.build_action_graph(act_a, act_b))
+    conds = [r.condition for r in plan.relations if r.condition is not None]
+    bn_obs = nn.Sequential(nn.Linear(obs_dim, D), nn.BatchNorm1d(D), nn.GELU())
+    def _vis(fn) -> bool:
+        return cj.check_visibility(fn, (obs, conds[0]), (obs_pert, conds[1]), grad_input_index=0).passed
+    assert _vis(lambda o, a: model.predict(model.encode(o[:, :-1]), a, visibility=plan.visibility)[:, :P])
+    assert not _vis(lambda o, a: model.predict(model.encode(o[:, :-1]), a, visibility="full")[:, :P])
+    assert not _vis(lambda o, a: model.predict(
+        bn_obs(o[:, :-1].reshape(B * (T - 1), obs_dim)).reshape(B, T - 1, D), a, visibility=plan.visibility)[:, :P])
+    with torch.no_grad():
+        h = model.encode(obs[:, :-1])
+        pa, pb = model.predict(h, conds[0], visibility=plan.visibility), model.predict(h, conds[1], visibility=plan.visibility)
+        torch.testing.assert_close(pa[:, :P], pb[:, :P], atol=1e-6, rtol=1e-5)
+        assert not torch.allclose(pa[:, P:], pb[:, P:], atol=1e-4, rtol=1e-4)
+    br_acts, br_tgt = torch.stack([c[:, P:] for c in conds], dim=1), torch.randn(B, 2, T - 1 - P, D)
+    def _loop() -> tuple[torch.Tensor, torch.Tensor]:
+        z = model.encode(obs[:, :-1])
+        pred = torch.stack([model.predict(z, c, visibility=plan.visibility)[:, P:] for c in conds], dim=1)
+        return pred, F.mse_loss(pred, br_tgt)
+    def _shared() -> tuple[torch.Tensor, torch.Tensor]:
+        z = model.encode(obs[:, :-1])
+        pred = model.predict_branches(z[:, :P], conds[0][:, :P], z[:, P:].unsqueeze(1).expand(-1, 2, -1, -1), br_acts, plan=plan)
+        return pred, F.mse_loss(pred, br_tgt)
+    assert cj.check_step_equivalence(_loop, _shared, list(model.parameters())).passed
+    def _step(stop: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        z = model.encode(obs)
+        p = model.predict(z[:, :-1], conds[0], visibility=plan.visibility)
+        return p, F.mse_loss(p, cj.resolve_target(z[:, 1:], stop_gradient=stop))
+    assert not cj.check_step_equivalence(
+        lambda: _step(plan.stop_gradient_target), lambda: _step(not plan.stop_gradient_target),
+        list(model.parameters())).passed
 
 
 def test_v2_understand_diagnostics_and_cost_sweep() -> None:
