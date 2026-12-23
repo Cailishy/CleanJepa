@@ -382,6 +382,23 @@ def _validate_branch_prefix_inputs(
         )
 
 
+def supports_branch_prefix_triton(
+    head_dim: int,
+    device: torch.device | str,
+    dtype: torch.dtype,
+    prefix_len: int = 1,
+) -> bool:
+    """Return True if the Triton branch-prefix kernel handles this shape, device, and dtype."""
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    return (
+        HAS_TRITON
+        and dev.type == "cuda"
+        and prefix_len > 0
+        and head_dim in _TRITON_HEAD_DIMS
+        and dtype in _TRITON_DTYPES
+    )
+
+
 def _fused_branch_prefix_attention_unchecked(
     q_b: torch.Tensor,
     k_p: torch.Tensor,
@@ -398,14 +415,7 @@ def _fused_branch_prefix_attention_unchecked(
     if B == 0 or K == 0 or M == 0:
         return torch.empty_like(q_b)
 
-    if (
-        use_triton
-        and HAS_TRITON
-        and q_b.is_cuda
-        and C > 0
-        and Dh in _TRITON_HEAD_DIMS
-        and q_b.dtype in _TRITON_DTYPES
-    ):
+    if use_triton and supports_branch_prefix_triton(Dh, q_b.device, q_b.dtype, prefix_len=C):
         return _FusedBranchPrefixAttnFn.apply(q_b, k_p, v_p, k_b, v_b, bool(causal_branches))
     return _branch_prefix_attention_pytorch(
         q_b, k_p, v_p, k_b, v_b, causal_branches=causal_branches

@@ -29,6 +29,10 @@ pretraining step (`VideoViTEncoder` + `MaskedPredictor` + `EMAEncoder` + `MultiB
 with static compile-safe mask lengths), reporting step ms, `clips_per_s`, `frames_per_s`, and
 peak GPU memory.
 
+Branch attention mode (`--mode branches`): forward+backward microbenchmark for independent
+targets sharing a read-only prefix (`loop`, folded `B * K` SDPA, and
+`execute_branch_transformer` `sdpa`/`packed`/supported CUDA `triton`).
+
 All modes report the median and the 10th and 90th percentiles in milliseconds and peak GPU memory,
 together with the run provenance. Results are only comparable on the same GPU with the same
 software versions.
@@ -48,6 +52,8 @@ Examples:
       --num-frames 16 --tubelet-size 2 --img-size 224 --patch-size 16 --embed-dim 384 \\
       --enc-depth 12 --enc-heads 6 --pred-dim 192 --pred-depth 6 --pred-heads 6 \\
       --batch-size 16 --out bench_vjepa.json
+  python recipes/bench_speed.py --mode branches --amp bf16 --batch-size 8 --pred-depth 6 \\
+      --pred-dim 384 --pred-heads 6 --num-targets 4 --fixed-context-len 196 --fixed-target-len 32
 """
 
 from __future__ import annotations
@@ -55,10 +61,13 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from torch import nn
 
 from cleanjepa import (
     FP8_RECIPES,
@@ -69,6 +78,7 @@ from cleanjepa import (
     MLPProjector,
     RDMReg,
     SIGReg,
+    StepProfiler,
     SVReg,
     VideoViTEncoder,
     VISReg,
@@ -76,14 +86,18 @@ from cleanjepa import (
     apply_fp8,
     build_planner,
     enable_fast_math,
+    execute_branch_transformer,
     gpu_normalize_pixels,
     hjepa_level_losses,
     make_adamw,
     maybe_compile,
     run_metadata,
+    visibility_attention_mask,
 )
 from cleanjepa.accel import pick_device, synchronize
 from cleanjepa.models import MaskedPredictor
+from cleanjepa.models.vit import TransformerBlock
+from cleanjepa.systems.prefix_attn_kernel import supports_branch_prefix_triton
 from cleanjepa.training import autocast_context, make_grad_scaler
 
 
@@ -93,7 +107,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--mode",
-        choices=["train", "hjepa", "plan", "image_pretrain", "video_pretrain"],
+        choices=["train", "hjepa", "plan", "image_pretrain", "video_pretrain", "branches"],
         default="train",
         help="What to time (default: train).",
     )
@@ -105,7 +119,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--pred-depth", type=int, default=6)
     p.add_argument("--pred-heads", type=int, default=16)
     p.add_argument(
-        "--pred-dim", type=int, default=None, help="image_pretrain mode: predictor/projector dim."
+        "--pred-dim", type=int, default=None, help="pretrain/branches: predictor/projector dim."
     )
     p.add_argument("--pred-dim-head", type=int, default=64)
     p.add_argument("--pred-mlp-dim", type=int, default=2048)
@@ -148,7 +162,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--num-targets",
         type=int,
         default=4,
-        help="image_pretrain ijepa: target blocks per image.",
+        help="image_pretrain/video_pretrain/branches: target blocks K.",
     )
     p.add_argument(
         "--independent-targets",
@@ -159,13 +173,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--fixed-context-len",
         type=int,
         default=None,
-        help="image_pretrain ijepa: fixed context length for static-shape benchmarking.",
+        help="ijepa/vjepa/branches: fixed context/prefix token length C.",
     )
     p.add_argument(
         "--fixed-target-len",
         type=int,
         default=None,
-        help="image_pretrain ijepa: fixed per-block target length for static-shape benchmarking.",
+        help="ijepa/vjepa/branches: fixed per-block target token length M.",
     )
     p.add_argument(
         "--num-global-views",
@@ -509,10 +523,131 @@ def _benchmark_video_pretrain(
     }
 
 
+def _emit_result(result: dict[str, object], out_path: str | None) -> None:
+    text = json.dumps(result, indent=2)
+    print(text)
+    if out_path:
+        Path(out_path).write_text(text + "\n")
+
+
+def _build_branch_benchmark(
+    batch_size: int, prefix_len: int, target_len: int, num_targets: int,
+    dim: int, depth: int, heads: int, device: torch.device, amp: str = "none",
+) -> tuple[
+    nn.ModuleList, torch.Tensor, torch.Tensor, torch.Tensor,
+    dict[str, Callable[[torch.Tensor, torch.Tensor], torch.Tensor]],
+]:
+    """Build shared `TransformerBlock` stack, leaf inputs, and read-only prefix branch paths."""
+    attn_dtype = {"none": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}.get(amp)
+    if attn_dtype is None or (amp == "fp16" and device.type != "cuda"):
+        raise ValueError(f"Unsupported --amp {amp!r} for --mode branches on {device.type}.")
+    if prefix_len < 0 or min(batch_size, target_len, num_targets, dim, depth, heads) < 1:
+        raise ValueError("Branches require prefix_len >= 0 and all other dims >= 1.")
+
+    torch.manual_seed(0)
+    blocks = nn.ModuleList([TransformerBlock(dim, heads) for _ in range(depth)]).to(device)
+    prefix = torch.randn(batch_size, prefix_len, dim, device=device, requires_grad=True)
+    b_shape = (batch_size, num_targets, target_len, dim)
+    branches = torch.randn(b_shape, device=device, requires_grad=True)
+    target = torch.randn(b_shape, device=device)
+    mask = (
+        visibility_attention_mask(prefix_len, target_len, visibility="isolated", device=device)
+        if prefix_len else None
+    )
+    last_idx = depth - 1
+
+    def run_loop(p: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        outs = []
+        for k in range(num_targets):
+            x = torch.cat([p, b[:, k]], dim=1) if prefix_len else b[:, k]
+            for blk in blocks:
+                x = blk(x, attn_mask=mask)
+            outs.append(x[:, prefix_len:])
+        return torch.stack(outs, dim=1)
+
+    def run_folded(p: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        x = torch.cat([p[:, None].expand(-1, num_targets, -1, -1), b], dim=2) if prefix_len else b
+        x = x.reshape(batch_size * num_targets, prefix_len + target_len, dim)
+        for idx, blk in enumerate(blocks):
+            x = blk(x, attn_mask=mask, output_start=prefix_len if idx == last_idx else 0)
+        return x.reshape(b_shape)
+
+    backends = ["sdpa", "packed"]
+    if supports_branch_prefix_triton(dim // heads, device, attn_dtype, prefix_len=prefix_len):
+        backends.append("triton")
+    impls: dict[str, Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = {
+        "loop": run_loop, "folded": run_folded,
+        **{
+            f"shared_prefix_{b}": partial(
+                execute_branch_transformer, blocks,
+                visibility="isolated", context_reads_target=False, backend=b,
+            )
+            for b in backends
+        },
+    }
+    return blocks, prefix, branches, target, impls
+
+
+def _benchmark_branches(
+    args: argparse.Namespace, device: torch.device, dtype: torch.dtype
+) -> dict[str, object]:
+    """Time forward+backward independent targets sharing a read-only prefix."""
+    pred_dim = args.pred_dim if args.pred_dim is not None else args.embed_dim
+    prefix_len = 64 if args.fixed_context_len is None else args.fixed_context_len
+    target_len = 16 if args.fixed_target_len is None else args.fixed_target_len
+    blocks, prefix, branches, target, impls = _build_branch_benchmark(
+        args.batch_size, prefix_len, target_len, args.num_targets,
+        pred_dim, args.pred_depth, args.pred_heads, device, amp=args.amp,
+    )
+    use_amp, profiler = args.amp != "none", StepProfiler(device)
+
+    def run_step(fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]) -> None:
+        with autocast_context(device, dtype, enabled=use_amp):
+            loss = F.mse_loss(fn(prefix, branches).float(), target)
+        loss.backward()
+
+    order = list(impls)
+    for step in range(-args.warmup, args.steps):
+        if step == 0:
+            synchronize(device)
+            order = list(impls)
+        for name in order:
+            blocks.zero_grad(set_to_none=True)
+            prefix.grad = branches.grad = None
+            if step < 0:
+                run_step(impls[name])
+            else:
+                with profiler.stage(name):
+                    run_step(impls[name])
+        order = order[1:] + order[:1]
+    blocks.zero_grad(set_to_none=True)
+    prefix.grad = branches.grad = None
+
+    implementations = {}
+    for name, stats in profiler.summary().items():
+        t = torch.tensor(stats.samples_ms, dtype=torch.float64)
+        implementations[name] = {
+            "median_ms": float(t.quantile(0.5)), "p10_ms": float(t.quantile(0.1)),
+            "p90_ms": float(t.quantile(0.9)),
+            "peak_memory_mb": None if stats.peak_mib is None else round(stats.peak_mib, 1),
+        }
+    return {
+        "mode": "branches", "config": vars(args),
+        "shapes": {
+            "batch_size": args.batch_size, "prefix_len": prefix_len, "target_len": target_len,
+            "num_targets": args.num_targets, "dim": pred_dim, "depth": args.pred_depth,
+            "heads": args.pred_heads, "head_dim": pred_dim // args.pred_heads,
+        },
+        "implementations": implementations, "provenance": run_metadata(device),
+    }
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     if args.steps < 1:
         raise SystemExit("--steps must be at least 1.")
+    if args.warmup < 0:
+        raise SystemExit("--warmup must be at least 0.")
     if args.mode == "hjepa" and args.rep != "cls":
         raise SystemExit("--mode hjepa requires --rep cls.")
     if args.mode == "plan" and args.amp in ("fp16", "fp8"):
@@ -545,16 +680,18 @@ def main(argv: list[str] | None = None) -> None:
         return times
 
     if args.mode == "image_pretrain":
-        result = _benchmark_image_pretrain(args, device, dtype, measure)
-        print(json.dumps(result, indent=2))
-        if args.out:
-            Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
+        _emit_result(_benchmark_image_pretrain(args, device, dtype, measure), args.out)
         return
     if args.mode == "video_pretrain":
-        result = _benchmark_video_pretrain(args, device, dtype, measure)
-        print(json.dumps(result, indent=2))
-        if args.out:
-            Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
+        _emit_result(_benchmark_video_pretrain(args, device, dtype, measure), args.out)
+        return
+    if args.mode == "branches":
+        if args.compile != "none":
+            raise SystemExit("--mode branches does not support --compile; use --compile none.")
+        try:
+            _emit_result(_benchmark_branches(args, device, dtype), args.out)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
         return
 
     encoder = ViTEncoder(args.img_size, args.patch_size, embed_dim=args.embed_dim, depth=args.enc_depth, heads=args.enc_heads)
@@ -650,9 +787,7 @@ def main(argv: list[str] | None = None) -> None:
             "params_m": round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
             "provenance": run_metadata(device),
         }
-    print(json.dumps(result, indent=2))
-    if args.out:
-        Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
+    _emit_result(result, args.out)
 
 
 if __name__ == "__main__":
