@@ -33,6 +33,14 @@ def _flatten_samples(emb: torch.Tensor) -> torch.Tensor:
     return x
 
 
+def _spectral_energy(flat: torch.Tensor) -> torch.Tensor:
+    centered = flat - flat.mean(dim=0, keepdim=True)
+    # PyTorch 2.2 has no MPS SVD. Keep the rest of the diagnostics on the input device.
+    if flat.device.type == "mps":
+        centered = centered.cpu()
+    return torch.linalg.svdvals(centered).square().to(flat.device)
+
+
 @torch.no_grad()
 def effective_rank(emb: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
     """Compute Roy & Vetterli spectral effective rank of centered embeddings in [1, min(M, D)].
@@ -47,14 +55,10 @@ def effective_rank(emb: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
     Returns:
         Scalar FP32 tensor representing effective dimensionality (1.0 = complete rank collapse).
     """
-    x = _flatten_samples(emb)
-    x = x - x.mean(dim=0, keepdim=True)
-    # Eigenvalues of sample covariance are proportional to squared singular values.
-    svals = torch.linalg.svdvals(x)
-    eigs = svals.square()
+    eigs = _spectral_energy(_flatten_samples(emb))
     total = eigs.sum()
     if total <= eps:
-        return torch.tensor(1.0, device=x.device, dtype=torch.float32)
+        return eigs.new_tensor(1.0)
     p = (eigs / total).clamp_min(eps)
     entropy = -(p * p.log()).sum()
     return entropy.exp()
@@ -110,9 +114,7 @@ def latent_geometry(emb: torch.Tensor, eps: float = 1e-12) -> dict[str, torch.Te
               representation whose columns all have equal variance.
     """
     flat = _flatten_samples(emb)
-    centered = flat - flat.mean(dim=0, keepdim=True)
-    svals = torch.linalg.svdvals(centered)
-    energy = svals.square()
+    energy = _spectral_energy(flat)
     total = energy.sum()
     if total <= eps:
         top1 = top10 = torch.zeros((), device=flat.device, dtype=torch.float32)
@@ -242,26 +244,26 @@ def prediction_residuals(
 ) -> dict[str, torch.Tensor]:
     """Per-group raw and variance-normalized prediction residuals in FP32.
 
-    Raw MSE drops toward zero when target representations collapse to a constant, making collapse
-    look like convergence. Dividing by the target's cross-batch variance per group (`nmse`) exposes
-    whether the predictor actually explains target variation (`nmse < 1`, `r2 > 0`) or only matches
-    a collapsing mean (`nmse >= 1` or tiny `target_var`).
+    Constant targets can have zero MSE without any predictive signal. Normalize by the
+    cross-batch variance of each group. A group with variance at or below `eps` makes
+    the unweighted mean NMSE and R² undefined, even if other groups vary.
 
     Args:
         pred: Predicted representations, at least 3D `(B, G, ..., D)` where `group_dim` indexes
             target blocks `K`, views `V`, or rollout horizon steps `T`.
         target: Target representations with the same shape as `pred`.
         group_dim: Axis indexing target groups or horizon steps (default `1`, must not be `0`).
-        eps: Numerical floor for target variance division.
+        eps: Minimum cross-batch target variance for defined `nmse` / `r2` (default `1e-8`).
 
     Returns:
         Detached FP32 tensors:
             - `mse_by_group`: `(G,)` raw MSE per group.
-            - `target_var_by_group`: `(G,)` mean per-feature target variance across batch per group.
-            - `nmse_by_group`: `(G,)` variance-normalized MSE (`mse / max(target_var, eps)`).
-            - `mse_mean`: scalar mean raw MSE.
-            - `nmse_mean`: scalar mean variance-normalized MSE.
-            - `r2_mean`: scalar `1 - nmse_mean` (1.0 = exact prediction, <= 0.0 = no better than mean).
+            - `target_var_by_group`: `(G,)` mean per-feature cross-batch target variance per group.
+            - `nmse_by_group`: `(G,)` `mse / target_var`, or `NaN` where `target_var <= eps`.
+            - `mse_mean`: scalar mean raw MSE across groups.
+            - `target_var_mean`: scalar mean target variance across groups.
+            - `nmse_mean`: scalar mean of `nmse_by_group` (`NaN` if any group is degenerate).
+            - `r2_mean`: scalar `1 - nmse_mean` (`NaN` if any group is degenerate).
     """
     if pred.shape != target.shape:
         raise ValueError(f"pred and target shapes differ: {tuple(pred.shape)} vs {tuple(target.shape)}.")
@@ -270,22 +272,26 @@ def prediction_residuals(
     dim = group_dim if group_dim >= 0 else pred.ndim + group_dim
     if dim <= 0 or dim >= pred.ndim - 1:
         raise ValueError(f"group_dim={group_dim} must select a group axis in [1, {pred.ndim - 2}].")
+    if eps < 0:
+        raise ValueError(f"eps must be >= 0, got {eps}.")
 
     p = pred.detach().float().movedim(dim, 1)  # (B, G, ..., D)
     t = target.detach().float().movedim(dim, 1)  # (B, G, ..., D)
     reduce_dims = (0,) + tuple(range(2, p.ndim))
     mse_by_group = (p - t).square().mean(dim=reduce_dims)  # (G,)
 
-    # Measure variance across batch (and any spatial/token axes) per feature, then average over D.
+    # Measure cross-batch variance per (group, ..., feature), then average over non-group axes.
     t_centered = t - t.mean(dim=0, keepdim=True)
     target_var_by_group = t_centered.square().mean(dim=reduce_dims)  # (G,)
-    nmse_by_group = mse_by_group / target_var_by_group.clamp_min(eps)
+    variance = target_var_by_group.masked_fill(target_var_by_group <= eps, float("nan"))
+    nmse_by_group = mse_by_group / variance
     nmse_mean = nmse_by_group.mean()
     return {
         "mse_by_group": mse_by_group,
         "target_var_by_group": target_var_by_group,
         "nmse_by_group": nmse_by_group,
         "mse_mean": mse_by_group.mean(),
+        "target_var_mean": target_var_by_group.mean(),
         "nmse_mean": nmse_mean,
         "r2_mean": 1.0 - nmse_mean,
     }

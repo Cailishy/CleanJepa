@@ -30,7 +30,8 @@ def test_prediction_relation_and_graph_validation_and_grouping() -> None:
     t_var = torch.tensor([[10, 11, 12], [13, 14, 15]])
 
     r0 = PredictionRelation("b0", "ctx", "tgt", ctx, t0, group="targets", visibility="isolated")
-    r1 = PredictionRelation("b1", "ctx", "tgt", ctx, t1, group="targets", visibility="isolated")
+    # Equal shapes make batching candidates even when the context positions differ.
+    r1 = PredictionRelation("b1", "ctx", "tgt", ctx + 1, t1, group="targets", visibility="isolated")
     r_diff_len = PredictionRelation("b2", "ctx", "tgt", ctx, t_var, group="targets", visibility="isolated")
     r_joint = PredictionRelation("b3", "ctx", "tgt", ctx, t0, group="targets", visibility="full")
 
@@ -240,3 +241,27 @@ def test_action_conditioned_causal_visibility_and_leak_detection() -> None:
     )
     assert not pooled_bn_leak.passed
     assert pooled_bn_leak.max_output_delta > 1e-4
+
+
+def test_equivalence_preserves_grads_and_distinguishes_unused_from_zero() -> None:
+    x, branch = nn.Parameter(torch.tensor(2.0)), nn.Parameter(torch.tensor(4.0))
+    x.grad = torch.tensor(7.0)
+
+    def unused():
+        return x, x.square()
+
+    def zero():
+        return x, x.square() + 0 * branch
+
+    params = [x, branch]
+    assert check_step_equivalence(unused, unused, params).passed
+    mismatch = check_step_equivalence(unused, zero, params)
+    assert not mismatch.passed and mismatch.max_grad_delta == float("inf")
+    assert x.grad.item() == 7.0 and branch.grad is None
+
+    # AdamW skips an unused parameter but applies weight decay to a zero gradient.
+    opt = torch.optim.AdamW([branch], lr=0.1, weight_decay=0.5)
+    for step, expected in [(unused, 4.0), (zero, 3.8)]:
+        step()[1].backward()
+        opt.step()
+        assert branch.item() == pytest.approx(expected)

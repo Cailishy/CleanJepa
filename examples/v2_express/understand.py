@@ -1,9 +1,8 @@
 """CleanJepa 2.0 Milestone 2 ("Understand"): controlled collapse diagnosis and cost sweep.
 
 Demonstrates Directions 3 & 4 of `ROADMAP.md` on ordinary PyTorch training loops:
-1. **Collapse diagnosis**: compares an unregularized representation collapse run against a
-   SIGReg-regularized healthy control. Both reach low raw prediction MSE, while `prediction_residuals`
-   (`nmse`, `r2`) + `latent_diagnostics` (`emb_std`, `eff_rank`) + `gradient_norms` cleanly separate them.
+1. **Collapse diagnosis**: compares an unregularized run with a SIGReg control. Read raw MSE
+   alongside target variance, normalized error, effective rank, and gradient norms.
 2. **Cost & bottleneck sweep**: profiles explicit training stages (`encode`, `predict`, `loss`,
    `backward`, `step`) across target block counts `K in (1, 2, 4, 8)`, identifies the limiting
    stage, and compares measured scaling against `estimate_transformer_cost`.
@@ -36,10 +35,10 @@ from cleanjepa import (
 
 
 def diagnose_collapse_vs_healthy(device: torch.device, *, steps: int = 25) -> dict[str, dict[str, float]]:
-    """Train a constant-collapse failure and a healthy SIGReg control with matching low raw MSE."""
+    """Compare latent prediction with and without SIGReg on the same synthetic sequence."""
     torch.manual_seed(0)
     B, T, in_dim, D = 32, 4, 16, 16
-    # Structured latent dynamics: x_{t+1} = 0.8 * x_t @ Q + noise (predictable when encoder stays non-degenerate).
+    # A noisy rotation preserves a predictable component across steps.
     q, _ = torch.linalg.qr(torch.randn(in_dim, in_dim))
     q = q.to(device)
     x = torch.zeros(B, T, in_dim, device=device)
@@ -54,27 +53,24 @@ def diagnose_collapse_vs_healthy(device: torch.device, *, steps: int = 25) -> di
         encoder = nn.Sequential(nn.Linear(in_dim, D), nn.GELU(), nn.Linear(D, D)).to(device)
         predictor = nn.Sequential(nn.Linear(D, D), nn.GELU(), nn.Linear(D, D)).to(device)
         opt = torch.optim.AdamW([*encoder.parameters(), *predictor.parameters()], lr=3e-2)
-        last_grads: dict[str, float] = {}
         for _ in range(steps):
             opt.zero_grad(set_to_none=True)
             z = encoder(x)  # (B, T, D)
-            pred = predictor(z[:, :-1])  # (B, T - 1, D)
-            target = z[:, 1:]
-            loss = F.mse_loss(pred, target)
+            loss = F.mse_loss(predictor(z[:, :-1]), z[:, 1:])
             if reg_weight > 0:
                 loss = loss + reg_weight * sigreg(z)
             loss.backward()
-            last_grads = gradient_norms({"encoder": encoder, "predictor": predictor})
             opt.step()
+
+        last_grads = gradient_norms({"encoder": encoder, "predictor": predictor})
 
         with torch.no_grad():
             z = encoder(x)
-            pred = predictor(z[:, :-1])
-            target = z[:, 1:]
-            res = prediction_residuals(pred, target, group_dim=1)
+            res = prediction_residuals(predictor(z[:, :-1]), z[:, 1:], group_dim=1)
             diag = latent_diagnostics(z)
         results[mode] = {
             "raw_mse": float(res["mse_mean"].item()),
+            "target_var": float(res["target_var_mean"].item()),
             "nmse": float(res["nmse_mean"].item()),
             "r2": float(res["r2_mean"].item()),
             "emb_std": float(diag["emb_std"].item()),
@@ -100,7 +96,6 @@ def sweep_target_blocks_cost(
     images = torch.randn(B, 3, 32, 32, device=device)
     order = torch.stack([torch.randperm(64, device=device) for _ in range(B)])
     ctx_idx = order[:, :Mc]
-    bytes_elem = 4  # FP32
 
     rows: list[dict[str, object]] = []
     for k in blocks:
@@ -124,7 +119,7 @@ def sweep_target_blocks_cost(
 
         summary = profiler.summary()
         pred_cost = estimate_transformer_cost(
-            B, Mc + Mb, pred_dim, depth=3, mlp_ratio=4.0, num_groups=k, bytes_per_elem=bytes_elem
+            B, Mc + Mb, pred_dim, depth=3, mlp_ratio=4.0, num_groups=k, bytes_per_elem=4
         )
         rows.append(
             {
@@ -143,7 +138,7 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
     p = argparse.ArgumentParser(description="Run CleanJepa 2.0 Milestone 2 diagnostics and cost sweep.")
     p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"])
     args = p.parse_args(argv)
-    device = pick_device() if args.device == "auto" else torch.device(args.device)
+    device = pick_device(args.device)
     out = {
         "collapse_diagnosis": diagnose_collapse_vs_healthy(device),
         "cost_sweep": sweep_target_blocks_cost(device),

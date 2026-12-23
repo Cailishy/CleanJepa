@@ -1,17 +1,14 @@
-"""CleanJepa 2.0 Milestone 3 ("Execute"): shared-prefix execution across two workloads.
+"""CleanJepa 2.0 Milestone 3 ("Execute"): loop, folded-batch, and shared-prefix execution.
 
-Applies one PyTorch-native optimization—evaluating a shared prefix once via
-`visibility_attention_mask` instead of `K` times—to two distinct JEPA workloads:
-1. **Masked prediction** (`visibility="isolated"`): `K` isolated target blocks sharing `Mc` context
-   tokens (`Mc + K * Mb` tokens instead of `K * (Mc + Mb)`).
-2. **Action-conditioned branching futures** (`visibility="causal"`): `K` action branches of horizon
-   `H` sharing `T_hist` history tokens (`T_hist + K * H` tokens instead of `K * (T_hist + H)`).
+Compares three forward+backward execution paths on ordinary PyTorch modules:
+- `loop`: explicit `K`-pass reference over `[prefix, branch_k]`.
+- `folded`: folded batch `(B * K, L, D)` with independent examples and no batch statistics.
+- `shared_prefix`: packed `[prefix, branch_0, ..., branch_{K-1}]` via `visibility_attention_mask`,
+  eligible only when all branches share one prefix-independent visibility policy (`"isolated"` or
+  `"causal"`). Bidirectional per-block I-JEPA (`"full"`) lets context tokens attend to their own
+  targets, so blocking that attention changes the task and is kept ineligible and separate.
 
-Checks numerical equivalence (outputs, loss, and parameter gradients) against the explicit
-`K`-pass reference loop, verifies branch/target isolation, and sweeps shapes to expose where
-shared-prefix execution beats folded-batch/loop execution and where the reference remains preferable.
-
-Run on CPU or CUDA:
+Run on CPU, CUDA, or MPS:
     python examples/v2_express/execute.py --device cpu
     python examples/v2_express/execute.py --device cuda
 """
@@ -20,21 +17,22 @@ from __future__ import annotations
 
 import argparse
 import json
-import time
 from collections.abc import Callable
-from statistics import median
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from cleanjepa import (
+    StepProfiler,
     check_step_equivalence,
     check_visibility,
     estimate_transformer_cost,
     pick_device,
     visibility_attention_mask,
 )
+from cleanjepa.models.vit import TransformerBlock
 
 
 class SharedPrefixTransformer(nn.Module):
@@ -42,91 +40,14 @@ class SharedPrefixTransformer(nn.Module):
 
     def __init__(self, dim: int = 64, heads: int = 4, depth: int = 3) -> None:
         super().__init__()
-        self.heads = heads
-        self.layers = nn.ModuleList(
-            [
-                nn.ModuleDict(
-                    {
-                        "norm1": nn.LayerNorm(dim),
-                        "qkv": nn.Linear(dim, 3 * dim),
-                        "proj": nn.Linear(dim, dim),
-                        "norm2": nn.LayerNorm(dim),
-                        "mlp": nn.Sequential(nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim)),
-                    }
-                )
-                for _ in range(depth)
-            ]
-        )
+        self.layers = nn.ModuleList(TransformerBlock(dim, heads) for _ in range(depth))
         self.out_norm = nn.LayerNorm(dim)
 
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor) -> torch.Tensor:
         """(B, L, D) + (L, L) bool mask -> (B, L, D)."""
-        B, L, D = x.shape
-        hd = D // self.heads
         for layer in self.layers:
-            h = layer["norm1"](x)
-            qkv = layer["qkv"](h).reshape(B, L, 3, self.heads, hd).permute(2, 0, 3, 1, 4)
-            q, k, v = qkv.unbind(0)
-            attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
-            x = x + layer["proj"](attn.transpose(1, 2).reshape(B, L, D))
-            x = x + layer["mlp"](layer["norm2"](x))
+            x = layer(x, attn_mask=attn_mask)
         return self.out_norm(x)
-
-
-def _time_alternating(
-    device: torch.device,
-    ref_fn: Callable[[], None],
-    opt_fn: Callable[[], None],
-    *,
-    warmup: int = 3,
-    repeats: int = 15,
-) -> dict[str, float]:
-    for fn in (ref_fn, opt_fn):
-        for _ in range(warmup):
-            fn()
-    ref_ms: list[float] = []
-    opt_ms: list[float] = []
-    ref_peak = 0.0
-    opt_peak = 0.0
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
-        for i in range(repeats):
-            order = (("ref", ref_fn), ("opt", opt_fn)) if i % 2 == 0 else (("opt", opt_fn), ("ref", ref_fn))
-            for name, fn in order:
-                torch.cuda.reset_peak_memory_stats(device)
-                s = torch.cuda.Event(enable_timing=True)
-                e = torch.cuda.Event(enable_timing=True)
-                s.record()
-                fn()
-                e.record()
-                e.synchronize()
-                dt = float(s.elapsed_time(e))
-                peak = float(torch.cuda.max_memory_allocated(device)) / float(2**20)
-                if name == "ref":
-                    ref_ms.append(dt)
-                    ref_peak = max(ref_peak, peak)
-                else:
-                    opt_ms.append(dt)
-                    opt_peak = max(opt_peak, peak)
-    else:
-        for i in range(repeats):
-            order = (("ref", ref_fn), ("opt", opt_fn)) if i % 2 == 0 else (("opt", opt_fn), ("ref", ref_fn))
-            for name, fn in order:
-                t0 = time.perf_counter()
-                fn()
-                dt = (time.perf_counter() - t0) * 1000.0
-                (ref_ms if name == "ref" else opt_ms).append(dt)
-
-    r_med, o_med = median(ref_ms), median(opt_ms)
-    out = {
-        "ref_ms": round(r_med, 4),
-        "shared_prefix_ms": round(o_med, 4),
-        "speedup": round(r_med / max(o_med, 1e-9), 4),
-    }
-    if device.type == "cuda":
-        out["ref_peak_mib"] = round(ref_peak, 2)
-        out["shared_prefix_peak_mib"] = round(opt_peak, 2)
-    return out
 
 
 def verify_and_benchmark_workload(
@@ -141,101 +62,136 @@ def verify_and_benchmark_workload(
     depth: int = 3,
     repeats: int = 10,
 ) -> dict[str, object]:
-    """Check equivalence, isolation, analytical FLOPs ratio, and timing for one shape."""
+    """Check equivalence vs K-loop, branch isolation, analytical FLOPs, and rotating timings."""
+    if repeats < 1:
+        raise ValueError(f"repeats must be positive, got {repeats}.")
     torch.manual_seed(0)
     model = SharedPrefixTransformer(dim=dim, heads=4, depth=depth).to(device)
-    prefix = torch.randn(batch_size, prefix_len, dim, device=device)
-    branches = torch.randn(batch_size, num_branches, branch_len, dim, device=device)
+    # Include the gradients that would flow back to the modules producing both inputs.
+    prefix = torch.randn(batch_size, prefix_len, dim, device=device, requires_grad=True)
+    branches = torch.randn(
+        batch_size, num_branches, branch_len, dim, device=device, requires_grad=True
+    )
     targets = torch.randn(batch_size, num_branches, branch_len, dim, device=device)
-
-    single_mask = visibility_attention_mask(prefix_len, branch_len, visibility=visibility, device=device)
-    packed_mask = visibility_attention_mask(
-        prefix_len, [branch_len] * num_branches, visibility=visibility, device=device
+    tracked = [*model.parameters(), prefix, branches]
+    single_mask = visibility_attention_mask(
+        prefix_len, branch_len, visibility=visibility, device=device
     )
 
-    def _ref_forward(p: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    def _loop_forward(p: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         outs = [
             model(torch.cat([p, b[:, k]], dim=1), single_mask)[:, prefix_len:]
             for k in range(num_branches)
         ]
         return torch.stack(outs, dim=1)  # (B, K, H, D)
 
-    def _packed_forward(p: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        x = torch.cat([p, b.reshape(batch_size, num_branches * branch_len, dim)], dim=1)
-        out = model(x, packed_mask)[:, prefix_len:]
-        return out.reshape(batch_size, num_branches, branch_len, dim)
+    def _folded_forward(p: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        repeated = p[:, None].expand(-1, num_branches, -1, -1)
+        x = torch.cat([repeated, b], dim=2).flatten(0, 1)  # (B * K, prefix + H, D)
+        return model(x, single_mask)[:, prefix_len:].reshape_as(b)
 
-    eq = check_step_equivalence(
-        lambda: (out := _ref_forward(prefix, branches), F.mse_loss(out, targets)),
-        lambda: (out := _packed_forward(prefix, branches), F.mse_loss(out, targets)),
-        list(model.parameters()),
-    )
-    assert eq.passed, f"Shared-prefix path diverged for {visibility}: {eq}"
+    alternatives = {"folded": _folded_forward}
+    flops_ratio = None
+    if visibility in ("isolated", "causal"):
+        packed_mask = visibility_attention_mask(
+            prefix_len, [branch_len] * num_branches, visibility=visibility, device=device
+        )
 
-    # Verify sibling branch isolation when K >= 2.
+        def _packed_forward(p: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            x = torch.cat([p, b.flatten(1, 2)], dim=1)
+            return model(x, packed_mask)[:, prefix_len:].reshape_as(b)
+
+        alternatives["shared_prefix"] = _packed_forward
+        folded_cost = estimate_transformer_cost(
+            batch_size, prefix_len + branch_len, dim, depth=depth, num_groups=num_branches
+        )
+        packed_cost = estimate_transformer_cost(
+            batch_size, prefix_len + num_branches * branch_len, dim, depth=depth
+        )
+        flops_ratio = round(folded_cost.forward_flops / packed_cost.forward_flops, 3)
+
+    def evaluate(
+        forward: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        out = forward(prefix, branches)
+        return out, F.mse_loss(out, targets)
+
+    equivalence = {}
+    for name, forward in alternatives.items():
+        eq = check_step_equivalence(
+            lambda: evaluate(_loop_forward), lambda f=forward: evaluate(f), tracked
+        )
+        assert eq.passed, f"{name} diverged for {visibility}: {eq}"
+        equivalence[name] = {"passed": eq.passed, "max_grad_delta": eq.max_grad_delta}
+
     isolation_passed = True
-    if num_branches >= 2:
+    if num_branches > 1:
         perturbed = branches.clone()
         perturbed[:, 1] = torch.randn_like(branches[:, 1])
-        vis = check_visibility(
-            lambda p, b: _packed_forward(p, b)[:, 0],
-            (prefix, branches),
-            (prefix, perturbed),
-            grad_input_index=0,
+        isolation_passed = all(
+            check_visibility(
+                lambda p, b, f=forward: f(p, b)[:, 0],
+                (prefix, branches), (prefix, perturbed), grad_input_index=0,
+            ).passed
+            for forward in alternatives.values()
         )
-        isolation_passed = vis.passed
 
-    def _ref_step() -> None:
-        model.zero_grad(set_to_none=True)
-        F.mse_loss(_ref_forward(prefix, branches), targets).backward()
+    profiler = StepProfiler(device)
+    paths = {"loop": _loop_forward, **alternatives}
+    order = list(paths)
+    for i in range(-3, repeats):
+        if i == 0:
+            profiler.reset()  # Exclude warmup.
+        for name in order:
+            with profiler.stage(name):
+                model.zero_grad(set_to_none=True)
+                prefix.grad = branches.grad = None
+                _, loss = evaluate(paths[name])
+                loss.backward()
+        order = order[1:] + order[:1]
 
-    def _packed_step() -> None:
-        model.zero_grad(set_to_none=True)
-        F.mse_loss(_packed_forward(prefix, branches), targets).backward()
-
-    timing = _time_alternating(device, _ref_step, _packed_step, repeats=repeats)
-    ref_cost = estimate_transformer_cost(
-        batch_size, prefix_len + branch_len, dim, depth=depth, num_groups=num_branches, bytes_per_elem=4
-    )
-    packed_cost = estimate_transformer_cost(
-        batch_size, prefix_len + num_branches * branch_len, dim, depth=depth, num_groups=1, bytes_per_elem=4
-    )
+    timings = {}
+    for name, stats in profiler.summary().items():
+        p10, median, p90 = np.percentile(stats.samples_ms, [10, 50, 90]).tolist()
+        timings[name] = {"median_ms": median, "p10_ms": p10, "p90_ms": p90}
+        if stats.peak_mib is not None:
+            timings[name]["peak_mib"] = stats.peak_mib
     return {
         "visibility": visibility,
-        "shape": {"B": batch_size, "prefix": prefix_len, "K": num_branches, "branch": branch_len, "D": dim},
-        "equiv_passed": eq.passed,
-        "max_grad_delta": eq.max_grad_delta,
+        "shape": {
+            "B": batch_size, "prefix": prefix_len, "K": num_branches,
+            "branch": branch_len, "D": dim,
+        },
+        "equivalence": equivalence,
         "isolation_passed": isolation_passed,
-        "analytical_flops_ratio": round(ref_cost.forward_flops / packed_cost.forward_flops, 3),
-        **timing,
+        "analytical_flops_ratio": flops_ratio,
+        "timings": timings,
+        "speedup_vs_folded": {
+            name: timings["folded"]["median_ms"] / stats["median_ms"]
+            for name, stats in timings.items() if name != "folded"
+        },
     }
 
 
 def main(argv: list[str] | None = None) -> dict[str, object]:
-    p = argparse.ArgumentParser(description="Run CleanJepa 2.0 Milestone 3 shared-prefix sweep.")
+    p = argparse.ArgumentParser(description="Run CleanJepa 2.0 execution comparison sweep.")
     p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"])
     p.add_argument("--repeats", type=int, default=10)
     args = p.parse_args(argv)
-    device = pick_device() if args.device == "auto" else torch.device(args.device)
+    device = pick_device(args.device)
 
-    # Include both high prefix-sharing regime (prefix >> branch, shared-prefix wins) and
-    # K=1 / short-prefix regimes (where reference has zero packing overhead).
     cases = [
-        ("isolated", 8, 48, 4, 8),   # Masked prediction: heavy shared context -> strong win
-        ("isolated", 8, 8, 4, 32),   # Masked prediction: short context, long targets -> attention overhead
-        ("isolated", 8, 32, 1, 16),  # Masked prediction: K=1 reference baseline
-        ("causal", 8, 32, 4, 8),     # Action-conditioned branching: shared history -> strong win
-        ("causal", 8, 8, 4, 24),     # Action-conditioned branching: short history, long branches
+        ("isolated", 8, 48, 4, 8),
+        ("isolated", 8, 8, 4, 32),
+        ("isolated", 8, 32, 1, 16),
+        ("causal", 8, 32, 4, 8),
+        ("causal", 8, 8, 4, 24),
+        ("full", 8, 48, 4, 8),
     ]
     rows = [
         verify_and_benchmark_workload(
-            device,
-            visibility=vis,
-            batch_size=B,
-            prefix_len=pref,
-            num_branches=K,
-            branch_len=br,
-            repeats=args.repeats,
+            device, visibility=vis, batch_size=B, prefix_len=pref, num_branches=K,
+            branch_len=br, repeats=args.repeats,
         )
         for vis, B, pref, K, br in cases
     ]

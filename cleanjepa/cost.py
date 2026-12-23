@@ -17,6 +17,8 @@ from dataclasses import dataclass
 
 import torch
 
+from cleanjepa.accel import synchronize
+
 
 @dataclass(frozen=True)
 class StageSummary:
@@ -27,6 +29,7 @@ class StageSummary:
     total_ms: float
     mean_ms: float
     peak_mib: float | None
+    samples_ms: tuple[float, ...]
 
 
 class StepProfiler:
@@ -51,26 +54,28 @@ class StepProfiler:
         """Measure elapsed time (and peak CUDA allocation when on CUDA) for `name`."""
         if not name:
             raise ValueError("stage name must be non-empty.")
-        use_cuda = self.device.type == "cuda" and torch.cuda.is_available()
-        if use_cuda:
+        if self.device.type == "cuda":
+            stream = torch.cuda.current_stream(self.device)
             torch.cuda.reset_peak_memory_stats(self.device)
             start = torch.cuda.Event(enable_timing=True)
             stop = torch.cuda.Event(enable_timing=True)
-            start.record()
+            start.record(stream)
             try:
                 yield
             finally:
-                stop.record()
+                stop.record(stream)
                 stop.synchronize()
                 elapsed = float(start.elapsed_time(stop))
                 peak = float(torch.cuda.max_memory_allocated(self.device)) / float(2**20)
                 self._times_ms.setdefault(name, []).append(elapsed)
                 self._peaks_mib[name] = max(self._peaks_mib.get(name, 0.0), peak)
         else:
+            synchronize(self.device)
             t0 = time.perf_counter()
             try:
                 yield
             finally:
+                synchronize(self.device)
                 elapsed = (time.perf_counter() - t0) * 1000.0
                 self._times_ms.setdefault(name, []).append(elapsed)
 
@@ -83,8 +88,9 @@ class StepProfiler:
                 name=name,
                 calls=len(values),
                 total_ms=total,
-                mean_ms=total / max(len(values), 1),
+                mean_ms=total / len(values),
                 peak_mib=self._peaks_mib.get(name),
+                samples_ms=tuple(values),
             )
         return out
 

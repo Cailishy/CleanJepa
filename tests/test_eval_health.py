@@ -42,6 +42,15 @@ def test_latent_geometry_known_answers():
     assert isotropic["isotropy"].item() > 0.5
 
 
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires MPS")
+def test_mps_spectral_diagnostics() -> None:
+    x = torch.cat([torch.eye(4), -torch.eye(4)])
+    stats = latent_geometry(x.to("mps"))
+    assert stats["effective_rank"].device.type == "mps"
+    assert stats["effective_rank"].item() == pytest.approx(4.0)
+    assert stats["top1_energy"].item() == pytest.approx(0.25)
+
+
 def test_noise_invariance_known_answers():
     torch.manual_seed(0)
     x = torch.randn(16, 4)

@@ -55,6 +55,16 @@ def test_prediction_residuals_known_answers_and_collapse_separation() -> None:
         prediction_residuals(target, target, group_dim=0)
 
 
+def test_constant_group_makes_normalized_error_undefined() -> None:
+    target = torch.tensor([[[-1.0], [2.0]], [[1.0], [2.0]]])
+    res = prediction_residuals(target, target)
+    assert res["mse_mean"] == 0
+    torch.testing.assert_close(res["target_var_by_group"], torch.tensor([1.0, 0.0]))
+    assert res["nmse_by_group"][0] == 0
+    assert res["nmse_by_group"][1].isnan()
+    assert res["nmse_mean"].isnan() and res["r2_mean"].isnan()
+
+
 def test_gradient_norms_exact_l2_and_deduplication() -> None:
     lin1 = nn.Linear(2, 2, bias=False)
     lin2 = nn.Linear(2, 2, bias=False)
@@ -76,8 +86,9 @@ def test_step_profiler_and_transformer_cost_model() -> None:
     with pytest.raises(ValueError, match="No stages"):
         profiler.limiting_stage()
 
-    with profiler.stage("fast"):
-        _ = torch.zeros(16)
+    for _ in range(2):
+        with profiler.stage("fast"):
+            _ = torch.zeros(16)
     with profiler.stage("heavy"):
         x = torch.randn(64, 64)
         for _ in range(40):
@@ -85,7 +96,10 @@ def test_step_profiler_and_transformer_cost_model() -> None:
 
     summary = profiler.summary()
     assert set(summary) == {"fast", "heavy"}
-    assert summary["fast"].calls == 1 and summary["heavy"].calls == 1
+    fast = summary["fast"]
+    assert fast.calls == len(fast.samples_ms) == 2
+    assert fast.mean_ms == sum(fast.samples_ms) / 2
+    assert summary["heavy"].calls == 1
     assert profiler.limiting_stage() == "heavy"
 
     # Closed-form Transformer FLOPs check:

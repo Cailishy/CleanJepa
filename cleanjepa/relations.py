@@ -14,6 +14,7 @@ optimized execution path matches a reference path in outputs, loss, and paramete
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -111,11 +112,12 @@ class PredictionGraph:
         return tuple(seen)
 
     def batch_groups(self) -> list[tuple[PredictionRelation, ...]]:
-        """Group relations whose structure and shapes allow batched execution without changing semantics.
+        """Group candidate relations that share structure and tensor shapes.
 
-        Relations belong to the same group only when they share `(source, target, group, visibility,
-        stop_gradient_target)` and matching tensor shapes for `source_indices`, `target_indices`,
-        and `condition`. Order of first appearance is preserved.
+        Relations fall in the same candidate group when they share `(source, target, group,
+        visibility, stop_gradient_target)` and matching shapes for `source_indices`,
+        `target_indices`, and `condition`. Order of first appearance is preserved. Matching shapes
+        alone do not establish that a prefix can be shared or that batching preserves semantics.
         """
         buckets: dict[tuple[Any, ...], list[PredictionRelation]] = {}
         for rel in self.relations:
@@ -320,40 +322,43 @@ class EquivalenceCheck:
 def check_step_equivalence(
     ref_step: Callable[[], tuple[torch.Tensor, torch.Tensor]],
     opt_step: Callable[[], tuple[torch.Tensor, torch.Tensor]],
-    params: Sequence[torch.nn.Parameter],
+    params: Sequence[torch.Tensor],
     *,
     atol: float = 1e-5,
     rtol: float = 1e-4,
 ) -> EquivalenceCheck:
-    """Compare two forward+backward executions on output, loss, and parameter gradients.
+    """Compare two executions on output, loss, and parameter gradient presence/values.
+
+    Use differentiable scalar losses and identical initial state for both calls.
+    The check leaves parameter `.grad` intact. It does not run the optimizer or reset buffers.
+    Missing gradients (`None`) and zero-tensor gradients are treated as unequal
+    (`passed=False`, `max_grad_delta=inf`) because AdamW skips `grad=None` but decays zero grads.
 
     Args:
-        ref_step: Zero-arg callable returning `(output, scalar_loss)` for the reference execution.
-        opt_step: Zero-arg callable returning `(output, scalar_loss)` for the alternate execution.
-        params: Trainable parameters whose gradients are compared after each backward pass.
+        ref_step: Zero-arg callable returning `(output, scalar_loss)` for the reference step.
+        opt_step: Zero-arg callable returning `(output, scalar_loss)` for the alternate step.
+        params: Parameters and input tensors whose gradients are compared.
         atol: Absolute tolerance for `torch.allclose`.
         rtol: Relative tolerance for `torch.allclose`.
 
     Returns:
         `EquivalenceCheck(max_output_delta, max_loss_delta, max_grad_delta, passed)`.
     """
-    tracked = [p for p in params if p.requires_grad]
+    tracked = tuple(p for p in params if p.requires_grad)
 
-    def _run(step_fn: Callable[[], tuple[torch.Tensor, torch.Tensor]]) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]:
-        for p in tracked:
-            p.grad = None
+    def _run(
+        step_fn: Callable[[], tuple[torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor | None, ...]]:
         out, loss = step_fn()
-        loss.backward()
-        grads = [
-            torch.zeros_like(p, dtype=torch.float32) if p.grad is None else p.grad.detach().float().clone()
-            for p in tracked
-        ]
-        return out.detach().float().clone(), loss.detach().float().clone(), grads
+        grads = torch.autograd.grad(loss, tracked, allow_unused=True) if tracked else ()
+        return out.detach().float(), loss.detach().float(), grads
 
     ref_out, ref_loss, ref_grads = _run(ref_step)
     opt_out, opt_loss, opt_grads = _run(opt_step)
     if ref_out.shape != opt_out.shape:
-        raise ValueError(f"Output shapes differ: {tuple(ref_out.shape)} vs {tuple(opt_out.shape)}.")
+        raise ValueError(
+            f"Output shapes differ: {tuple(ref_out.shape)} vs {tuple(opt_out.shape)}."
+        )
 
     max_out = float((ref_out - opt_out).abs().max().item())
     max_loss = float((ref_loss - opt_loss).abs().item())
@@ -363,11 +368,13 @@ def check_step_equivalence(
     max_grad = 0.0
     grad_ok = True
     for g_ref, g_opt in zip(ref_grads, opt_grads, strict=True):
-        diff = float((g_ref - g_opt).abs().max().item())
-        if diff > max_grad:
-            max_grad = diff
-        if not torch.allclose(g_ref, g_opt, rtol=rtol, atol=atol):
-            grad_ok = False
+        if g_ref is None or g_opt is None:
+            if g_ref is not g_opt:
+                return EquivalenceCheck(max_out, max_loss, math.inf, False)
+            continue
+        diff = (g_ref - g_opt).abs().max().item()
+        max_grad = max(max_grad, diff)
+        grad_ok = grad_ok and torch.allclose(g_ref, g_opt, rtol=rtol, atol=atol)
 
     return EquivalenceCheck(
         max_output_delta=max_out,

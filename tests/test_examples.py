@@ -9,11 +9,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-EXAMPLE_PATH = Path(__file__).resolve().parent.parent / "examples" / "microduck_ice" / "microduck_ice_jepa.py"
+EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
 
 
-def _load_example_module():
-    spec = importlib.util.spec_from_file_location("microduck_ice_jepa", EXAMPLE_PATH)
+def _load_example_module(name: str = "microduck_ice/microduck_ice_jepa"):
+    path = EXAMPLES / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -144,11 +145,7 @@ def test_example_cli_parser() -> None:
 
 def test_ice_soccer_body_frame_and_phase_features() -> None:
     """ball_in_body_frame rotates world offsets by exact yaw, and extra_dims=1 zero-inits cleanly."""
-    soccer_path = EXAMPLE_PATH.with_name("microduck_ice_soccer.py")
-    spec = importlib.util.spec_from_file_location("microduck_ice_soccer", soccer_path)
-    assert spec is not None and spec.loader is not None
-    soccer = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(soccer)
+    soccer = _load_example_module("microduck_ice/microduck_ice_soccer")
 
     # Robot at (1, 2) facing +90 deg (+y world); ball at (1, 3) is +1.0 m straight ahead in body frame.
     c45 = 0.5**0.5
@@ -207,11 +204,7 @@ def test_proprio_jepa_exact_window_length_and_min_trajectories() -> None:
 def test_set_friction_env_ids_only_updates_reset_envs() -> None:
     """Per-env friction randomization leaves active (non-reset) environments untouched."""
     mod = _load_example_module()
-    soccer_path = EXAMPLE_PATH.with_name("microduck_ice_soccer.py")
-    spec = importlib.util.spec_from_file_location("microduck_ice_soccer", soccer_path)
-    assert spec is not None and spec.loader is not None
-    soccer = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(soccer)
+    soccer = _load_example_module("microduck_ice/microduck_ice_soccer")
 
     init = torch.ones(4, 128, 3)
     env = SimpleNamespace(sim=SimpleNamespace(model=SimpleNamespace(geom_friction=init.clone())))
@@ -233,15 +226,20 @@ def test_set_friction_env_ids_only_updates_reset_envs() -> None:
     )
 
 
-def test_v2_express_three_reference_workloads() -> None:
+def test_v2_express_three_reference_workloads(monkeypatch: pytest.MonkeyPatch) -> None:
     """CleanJepa 2.0 Milestone 1 reference workloads pass visibility and equivalence checks on CPU."""
-    path = Path(__file__).resolve().parent.parent / "examples" / "v2_express" / "workloads.py"
-    spec = importlib.util.spec_from_file_location("v2_express_workloads", path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = _load_example_module("v2_express/workloads")
 
+    targets = []
+    loss = mod.F.smooth_l1_loss
+
+    def record(pred, target):
+        targets.append(target)
+        return loss(pred, target)
+
+    monkeypatch.setattr(mod.F, "smooth_l1_loss", record)
     out = mod.main(["--device", "cpu", "--steps", "2"])
+    assert not torch.equal(targets[-1], targets[-2])
     assert out["masked"]["loop_vs_packed_equiv"] is True
     assert out["masked"]["isolated_visibility_passed"] is True
     assert out["masked"]["joint_leak_detected"] is True
@@ -255,13 +253,10 @@ def test_v2_express_three_reference_workloads() -> None:
 
 def test_v2_understand_diagnostics_and_cost_sweep() -> None:
     """CleanJepa 2.0 Milestone 2 separates collapse from healthy runs and scales monotonically with K."""
-    path = Path(__file__).resolve().parent.parent / "examples" / "v2_express" / "understand.py"
-    spec = importlib.util.spec_from_file_location("v2_understand", path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = _load_example_module("v2_express/understand")
 
     diag = mod.diagnose_collapse_vs_healthy(torch.device("cpu"), steps=25)
+    assert diag["collapsed"]["target_var"] < diag["healthy"]["target_var"]
     assert diag["collapsed"]["emb_std"] < diag["healthy"]["emb_std"] * 0.5
     assert diag["healthy"]["eff_rank"] > 3.0
     assert diag["healthy"]["r2"] > 0.3
@@ -274,13 +269,9 @@ def test_v2_understand_diagnostics_and_cost_sweep() -> None:
 
 def test_v2_execute_shared_prefix_equivalence_across_two_workloads() -> None:
     """CleanJepa 2.0 Milestone 3 shared-prefix path matches reference outputs and gradients on both workloads."""
-    path = Path(__file__).resolve().parent.parent / "examples" / "v2_express" / "execute.py"
-    spec = importlib.util.spec_from_file_location("v2_execute", path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = _load_example_module("v2_express/execute")
 
-    for vis in ("isolated", "causal"):
+    for vis in ("isolated", "causal", "full"):
         row = mod.verify_and_benchmark_workload(
             torch.device("cpu"),
             visibility=vis,
@@ -292,7 +283,16 @@ def test_v2_execute_shared_prefix_equivalence_across_two_workloads() -> None:
             depth=2,
             repeats=2,
         )
-        assert row["equiv_passed"] is True
-        assert row["isolation_passed"] is True
-        assert row["max_grad_delta"] < 1e-5
-        assert row["analytical_flops_ratio"] > 1.0
+        expected = {"folded"} if vis == "full" else {"folded", "shared_prefix"}
+        assert row["equivalence"].keys() == expected
+        assert row["timings"].keys() == expected | {"loop"}
+        assert row["isolation_passed"]
+        for eq in row["equivalence"].values():
+            assert eq["passed"] and eq["max_grad_delta"] < 1e-5
+        for timing in row["timings"].values():
+            assert 0 < timing["p10_ms"] <= timing["median_ms"] <= timing["p90_ms"]
+        if vis != "full":
+            assert row["analytical_flops_ratio"] > 1
+            folded = row["timings"]["folded"]["median_ms"]
+            packed = row["timings"]["shared_prefix"]["median_ms"]
+            assert row["speedup_vs_folded"]["shared_prefix"] == pytest.approx(folded / packed)
