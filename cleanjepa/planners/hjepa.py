@@ -416,11 +416,15 @@ class HierarchicalPlanner:
         ctx_window = self._context_window(level)
         gen = self._generator(device)
         rollout_fn = self._rollout_for(level, ctx_window, device)
-        past_dev = (
-            past_actions.to(device).expand(B, H_init - 1, action_dim)
-            if past_actions is not None and H_init > 1
-            else None
-        )
+        expected_past = (B, H_init - 1, action_dim)
+        if past_actions is None:
+            past_dev = torch.zeros(expected_past, device=device) if H_init > 1 else None
+        else:
+            if tuple(past_actions.shape) != expected_past:
+                raise ValueError(
+                    f"past_actions must have shape (B, H - 1, A) = {expected_past}, got {tuple(past_actions.shape)}"
+                )
+            past_dev = past_actions.to(device) if H_init > 1 else None
         total = B * S
         step = total if self.max_batch is None else self.max_batch
 
@@ -483,12 +487,23 @@ class HierarchicalPlanner:
                     )
             with disable_autocast(device):
                 goal_chunk = goal_target[item]  # (rows, 1, T_g, D_goal)
-                cost = self._score_states(pred_for_cost.float(), goal_chunk.float(), cost_last_n=cost_last_n)
+                pred_states = pred_for_cost.float()
+                target_states = goal_chunk.float()
+                if goal_level > level and not dense_projection:
+                    # Upper-level targets are a prefix of predicted subgoals (stride * 1, stride * 2, ...);
+                    # align both sequences from the front before tail scoring.
+                    n_align = min(pred_states.size(2), target_states.size(2))
+                    pred_states = pred_states[:, :, :n_align, :]
+                    target_states = target_states[:, :, :n_align, :]
+                cost = self._score_states(pred_states, target_states, cost_last_n=cost_last_n)
                 if pred_act_up is not None and goal_action is not None and pred_act_up.size(2) > 0:
                     goal_act_chunk = goal_action[item]  # (rows, 1, T_ga, A_up)
-                    w_act = min(cost_last_n, pred_act_up.size(2), goal_act_chunk.size(2))
-                    pred_act_tail = pred_act_up[:, :, -w_act:].float()
-                    goal_act_tail = goal_act_chunk[:, :, -w_act:].float().expand_as(pred_act_tail)
+                    n_act = min(pred_act_up.size(2), goal_act_chunk.size(2))
+                    pred_act = pred_act_up[:, :, :n_act].float()
+                    goal_act = goal_act_chunk[:, :, :n_act].float()
+                    w_act = min(cost_last_n, n_act)
+                    pred_act_tail = pred_act[:, :, -w_act:]
+                    goal_act_tail = goal_act[:, :, -w_act:].expand_as(pred_act_tail)
                     act_err = (pred_act_tail - goal_act_tail).square()
                     cost = cost + self.action_cost_weight * act_err.sum(dim=(-2, -1))  # As H-JEPA's `_action_cost`.
                 return cost.squeeze(1)  # (rows,)

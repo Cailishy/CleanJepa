@@ -667,3 +667,98 @@ def test_hierarchical_planner_max_batch_parity_compile_fallback_and_validation()
         atol=1e-5,
     )
     assert built_chunked._compiled_rollouts == {}
+
+
+def test_hierarchical_planner_subgoal_alignment_and_past_actions_validation():
+    class _AdditiveSubgoalLevel(torch.nn.Module):
+        def __init__(self, stride: int = 1, state_scale: float = 1.0):
+            super().__init__()
+            self.history_size = 1
+            self.embed_dim = 2
+            self.action_dim = 2
+            self.temporal_stride = stride
+            self.temporal_window_size = 1
+            self.state_scale = state_scale
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+
+        def encode_pixels(self, pixels: torch.Tensor) -> torch.Tensor:
+            return pixels[:, :, 0, 0, :2]
+
+        def encode_states(self, lower_emb: torch.Tensor, *, stride: int | None = None) -> torch.Tensor:
+            s = self.temporal_stride if stride is None else int(stride)
+            return lower_emb[:, ::s]
+
+        def encode_actions(self, actions: torch.Tensor) -> torch.Tensor:
+            return actions
+
+        def encode_macro_actions(
+            self,
+            lower_act: torch.Tensor,
+            *,
+            num_chunks: int,
+            stride: int | None = None,
+            update_queue: bool = True,
+        ) -> tuple[torch.Tensor, None]:
+            s = self.temporal_stride if stride is None else int(stride)
+            chunks = [lower_act[:, c * s : (c + 1) * s].sum(dim=1) for c in range(num_chunks)]
+            return torch.stack(chunks, dim=1), None
+
+        def predict(self, emb: torch.Tensor, act_emb: torch.Tensor) -> torch.Tensor:
+            return emb + self.state_scale * act_emb
+
+        def get_latent_action_queue(self) -> torch.Tensor | None:
+            return None
+
+    class _ExactHJEPA(HJEPAWorldModel):
+        def __init__(self, l1_state_scale: float = 1.0):
+            torch.nn.Module.__init__(self)
+            self.level1 = _AdditiveSubgoalLevel(stride=1, state_scale=l1_state_scale)
+            self.upper_levels = torch.nn.ModuleList([_AdditiveSubgoalLevel(stride=2, state_scale=1.0)])
+
+    start = torch.zeros(1, 1, 3, 2, 2)
+    goal = torch.zeros(1, 1, 3, 2, 2)
+    goal[0, 0, 0, 0, :2] = torch.tensor([4.0, -2.0])
+
+    # Default horizon=4 with stride=2 produces two upper states [z_2, z_4], while num_subgoals=1
+    # targets only the first upper waypoint z_2 = (2, -1). Actions [0:2] must hit (2, -1) directly.
+    act_state = HierarchicalPlanner(
+        _ExactHJEPA(), horizon=4, upper_horizon=2, num_subgoals=1, cost_last_n=1,
+        num_samples=1, n_steps=120, lr=0.2, seed=0,
+    ).plan(start, goal, action_dim=2)
+    assert torch.allclose(act_state[:, :2].sum(dim=1), torch.tensor([[2.0, -1.0]]), atol=5e-2)
+    assert torch.allclose(act_state[:, 2:], torch.zeros(1, 2, 2), atol=1e-6)
+
+    # Reverse mismatch (horizon=2 -> [z_2], num_subgoals=2 -> [g_2=(0,0), g_4=(4,-2)]):
+    # Level 1 must align z_2 with g_2=(0, 0), not with the later anchored goal g_4=(4, -2).
+    act_short = HierarchicalPlanner(
+        _ExactHJEPA(), horizon=2, upper_horizon=2, num_subgoals=2, cost_last_n=1,
+        num_samples=1, n_steps=[100, 0], lr=0.2, seed=0,
+    ).plan(start, goal, action_dim=2)
+    assert torch.allclose(act_short.sum(dim=1), torch.zeros(1, 2), atol=1e-6)
+
+    # Macro-action alignment (state_scale=0 isolates action_cost_weight): horizon=4 -> [A_0, A_1],
+    # num_subgoals=1 targets A_0 = (2, -1), so actions [0:2] sum to (2, -1) and [2:4] stay 0.
+    act_macro = HierarchicalPlanner(
+        _ExactHJEPA(l1_state_scale=0.0), horizon=4, upper_horizon=2, num_subgoals=1, cost_last_n=1,
+        action_cost_weight=1.0, num_samples=1, n_steps=120, lr=0.2, seed=0,
+    ).plan(start, goal, action_dim=2)
+    assert torch.allclose(act_macro[:, :2].sum(dim=1), torch.tensor([[2.0, -1.0]]), atol=5e-2)
+    assert torch.allclose(act_macro[:, 2:], torch.zeros(1, 2, 2), atol=1e-6)
+
+    # H > 1 with past_actions=None zero-pads (H - 1) past transitions and matches explicit zeros;
+    # mismatched past_actions shapes raise ValueError.
+    model = _tiny_hjepa(num_levels=2, strides=(2,), windows=(1,), history_size=3, queue_size=8).eval()
+    init_h3 = torch.randn(2, 3, 3, 16, 16)
+    goal_1 = torch.randn(2, 1, 3, 16, 16)
+    common = dict(horizon=2, upper_horizon=2, num_samples=3, n_steps=2, predictor_context="train", seed=0)
+    plan_none = HierarchicalPlanner(model, **common).plan(init_h3, goal_1, action_dim=2, past_actions=None)
+    plan_zero = HierarchicalPlanner(model, **common).plan(
+        init_h3, goal_1, action_dim=2, past_actions=torch.zeros(2, 2, 2)
+    )
+    assert plan_none.shape == (2, 2, 2)
+    assert torch.equal(plan_none, plan_zero)
+    for bad_len in (1, 3):
+        with pytest.raises(ValueError, match="past_actions"):
+            HierarchicalPlanner(model, **common).plan(
+                init_h3, goal_1, action_dim=2, past_actions=torch.zeros(2, bad_len, 2)
+            )
