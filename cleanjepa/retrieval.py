@@ -260,6 +260,15 @@ def extract_multimodal_features(
     )
 
 
+def _normalize_features(features: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Normalize a feature matrix for cosine ranking in FP32."""
+    features = features.to(device=device, dtype=torch.float32)
+    # A NaN target makes every comparison false, giving rank zero and a false top-k hit.
+    if not torch.isfinite(features).all():
+        raise ValueError("Retrieval features must be finite")
+    return F.normalize(features, dim=-1, eps=1e-12)
+
+
 def _compute_paired_ranks(
     queries: torch.Tensor,
     gallery: torch.Tensor,
@@ -328,8 +337,8 @@ def retrieval_evaluate(
 
     dev = torch.device(device) if device is not None else vis_feats.device
     with torch.no_grad(), disable_autocast(dev):
-        v = F.normalize(vis_feats.to(device=dev, dtype=torch.float32), dim=-1, eps=1e-12)
-        t = F.normalize(txt_feats.to(device=dev, dtype=torch.float32), dim=-1, eps=1e-12)
+        v = _normalize_features(vis_feats, dev)
+        t = _normalize_features(txt_feats, dev)
 
         ranks_i2t = _compute_paired_ranks(v, t, chunk_size)
         ranks_t2i = _compute_paired_ranks(t, v, chunk_size)
@@ -397,17 +406,13 @@ def zeroshot_evaluate(
                 f"labels must lie in [0, {num_classes - 1}], got range "
                 f"[{int(y.min().item())}, {int(y.max().item())}]"
             )
-        protos = F.normalize(
-            class_text_feats.to(device=dev, dtype=torch.float32), dim=-1, eps=1e-12
-        )
+        protos = _normalize_features(class_text_feats, dev)
 
         top1_correct = 0
         top5_correct = 0
         for start in range(0, n_samples, chunk_size):
             end = min(start + chunk_size, n_samples)
-            v_chunk = F.normalize(
-                vis_feats[start:end].to(device=dev, dtype=torch.float32), dim=-1, eps=1e-12
-            )
+            v_chunk = _normalize_features(vis_feats[start:end], dev)
             sim = v_chunk @ protos.T  # (chunk, C)
             chunk_y = y[start:end]
             pos = sim.gather(1, chunk_y.unsqueeze(1))  # (chunk, 1)

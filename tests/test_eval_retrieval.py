@@ -102,6 +102,20 @@ def test_retrieval_evaluate_permuted_anti_aligned_exact_ranks_and_tie_safe():
     assert collapsed["i2t_medr"] == 8.0 and collapsed["t2i_medr"] == 8.0
 
 
+@pytest.mark.parametrize("bad", [math.nan, math.inf])
+def test_retrieval_rejects_nonfinite_features(bad):
+    feats = torch.eye(3)
+    invalid = feats.clone()
+    invalid[-1, 0] = bad
+    labels = torch.arange(3)
+
+    for vis, text in ((invalid, feats), (feats, invalid)):
+        with pytest.raises(ValueError, match="finite"):
+            retrieval_evaluate(vis, text, chunk_size=2)
+        with pytest.raises(ValueError, match="finite"):
+            zeroshot_evaluate(vis, labels, text, chunk_size=2)
+
+
 def test_zeroshot_evaluate_orthogonal_prototypes_hand_ranking_and_tie_safe():
     gen = torch.Generator().manual_seed(0)
     num_classes, dim = 6, 12
