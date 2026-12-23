@@ -23,14 +23,15 @@ flat, explicit PyTorch training loop:
      to decay smoothly from `optim.lr` to `optim.min_lr` over the remaining epochs.
 
 Differences from the official code (`facebookresearch/jepa` / `facebookresearch/vjepa2`):
-  - Samples one `MultiBlock3DMasker` mask group per step (official V-JEPA averages two groups:
-    8 short-range blocks at 15% and 2 long-range blocks at 70%).
-  - Official 3D sin-cos position embeddings (`pos_embed_type=sincos`) and `norm_eps=1e-6` are
-    enabled in `configs/vjepa_vit_l.yaml` and `configs/vjepa_vit_s_wsd.yaml`.
-  - Optional compile-safe static 3D mask lengths (`fixed_context_len`, `fixed_target_len`) are
-    auto-populated when `system.compile=true` to avoid TorchInductor dynamic-shape recompiles.
-  - Linear LR warmup starts from `lr / warmup_steps` and spans `total_steps` without `ipe_scale`.
-  - Runs single-device (CPU/CUDA/MPS) without mandatory multi-node DDP launcher plumbing.
+  - `configs/vjepa_vit_l.yaml` and `configs/vjepa_vit_s_wsd.yaml` sample one `MultiBlock3DMasker`
+    mask group per step; setting `masking.extra.groups` enables multi-group masking (one full
+    teacher pass, per-group context/predictor with `mask_group=g`, equal-weighted per-group L1).
+  - Supports 3D sin-cos position embeddings (`pos_embed_type=sincos`, optional `uniform_power`)
+    and `norm_eps=1e-6`.
+  - Compile-safe static mask lengths (`fixed_context_len`, `fixed_target_len`) auto-populate only
+    for legacy single-group masking.
+  - Linear LR warmup starts from `lr / warmup_steps`, grad clipping uses one global norm, and
+    runs single-device or `torchrun` DDP/FSDP2 without SLURM plumbing.
 
 Examples:
   # V-JEPA ViT-S/16 with Muon + WSD on a local video folder
@@ -73,6 +74,7 @@ from torch.utils.data import (
 from cleanjepa import (
     EMAEncoder,
     MLPProjector,
+    PredictionRelation,
     all_gather_with_grad,
     build_encoder,
     build_objective,
@@ -80,12 +82,14 @@ from cleanjepa import (
     cleanup_distributed,
     enable_fast_math,
     eval_mode,
+    gather_tokens,
     gpu_normalize_pixels,
     import_encoder_modules,
     init_distributed,
     latent_diagnostics,
     maybe_compile,
     pick_device,
+    resolve_target,
     run_metadata,
     synchronize,
 )
@@ -183,11 +187,35 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
                 cfg.predictor.extra.setdefault("pos_embed_type", "sincos")
             if cfg.predictor.extra.get("pos_embed_type") == "sincos":
                 cfg.predictor.extra["grid_size"] = [t_grid, h_grid, w_grid]
+                if "uniform_power" in cfg.encoder.extra:
+                    cfg.predictor.extra.setdefault(
+                        "uniform_power", cfg.encoder.extra["uniform_power"]
+                    )
     else:
         num_tokens = cfg.predictor.num_tokens
 
     cfg.predictor.embed_dim = cfg.encoder.embed_dim
-    if cfg.system.compile:
+
+    groups = cfg.masking.extra.get("groups")
+    if groups is not None:
+        if not isinstance(groups, (list, tuple)) or not groups:
+            raise ValueError(
+                f"masking.extra.groups must be a non-empty list of mappings, got {groups!r}."
+            )
+        if (
+            cfg.masking.extra.get("fixed_context_len") is not None
+            or cfg.masking.extra.get("fixed_target_len") is not None
+        ):
+            raise ValueError(
+                "masking.extra.fixed_context_len and fixed_target_len cannot be used with "
+                "masking.extra.groups."
+            )
+        if cfg.predictor.name == "masked" and cfg.predictor.num_mask_tokens < len(groups):
+            raise ValueError(
+                f"predictor.num_mask_tokens ({cfg.predictor.num_mask_tokens}) must be >= "
+                f"len(masking.extra.groups) ({len(groups)})."
+            )
+    elif cfg.system.compile:
         default_mc, default_mt = default_fixed_mask_lens_3d(
             num_tokens,
             cfg.masking.num_targets,
@@ -287,61 +315,75 @@ def video_forward_loss(
     reg_weight: float,
     gather_reg: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, float]]:
-    """Run one 3D masked video JEPA forward step (EMA or anti-collapse regularizer).
+    """Run one 3D masked video JEPA step across single or grouped masks.
 
     Args:
         clips_btchw: `(B, T, C, H, W)` uint8 or float32 video batch on `device`.
 
     Returns:
-        `(loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats)` where `diag_emb` has shape
-        `(B, D)` for `latent_diagnostics`.
+        `(loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats)` with `diag_emb` `(B, D)`.
     """
     clips = clips_btchw
     if random_crop:
-        clips = gpu_video_random_resized_crop(
-            clips, img_size, layout="btchw", generator=mask_gen
+        clips = gpu_video_random_resized_crop(clips, img_size, layout="btchw", generator=mask_gen)
+    video = gpu_normalize_pixels(clips, img_size=img_size).permute(0, 2, 1, 3, 4).contiguous()
+
+    mask_out = masker(video.size(0), generator=mask_gen, device=device)
+    mask_groups = [mask_out] if isinstance(mask_out, tuple) else mask_out
+    relations = [
+        PredictionRelation(
+            name=f"group_{g}",
+            source="context",
+            target="teacher" if ema is not None else "online",
+            source_indices=ctx_idx,
+            target_indices=tgt_idx,
+            visibility="full",
+            stop_gradient_target=ema is not None,
         )
-    clips = gpu_normalize_pixels(clips, img_size=img_size)  # (B, T, C, H, W) float32
-    video = clips.permute(0, 2, 1, 3, 4).contiguous()  # (B, C, T, H, W)
+        for g, (ctx_idx, tgt_idx) in enumerate(mask_groups)
+    ]
 
-    batch_size = video.size(0)
-    ctx_idx, tgt_idx = masker(batch_size, generator=mask_gen, device=device)
-
-    extra_stats: dict[str, float] = {}
-    if ema is not None:
-        with (
-            torch.no_grad(),
-            autocast_context(device, amp_dtype, enabled=use_amp),
-        ):
-            h = ema(video)  # (B, N, D)
-            h_norm = F.layer_norm(h.float(), (h.size(-1),))
-            gather_idx = tgt_idx.unsqueeze(-1).expand(-1, -1, h_norm.size(-1))
-            tgt = torch.gather(h_norm, 1, gather_idx)
-        with autocast_context(device, amp_dtype, enabled=use_amp):
-            ctx = enc_run(video, mask_indices=ctx_idx)
-            pred = pred_run(ctx, ctx_idx, tgt_idx, mask_group=0)
-            pred_loss = F.l1_loss(pred.float(), tgt)
-        reg_loss = torch.zeros((), device=device, dtype=torch.float32)
-        loss = pred_loss
-        diag_emb = h.detach().float().mean(dim=1)  # (B, D)
-    else:
-        assert proj_run is not None
-        with autocast_context(device, amp_dtype, enabled=use_amp):
+    with autocast_context(device, amp_dtype, enabled=use_amp):
+        if ema is not None:
+            with torch.no_grad():
+                h = ema(video)  # (B, N, D)
+        else:
             h = enc_run(video)  # (B, N, D)
-            h_norm = F.layer_norm(h.float(), (h.size(-1),))
-            gather_idx = tgt_idx.unsqueeze(-1).expand(-1, -1, h_norm.size(-1))
-            tgt = torch.gather(h_norm, 1, gather_idx)
-            ctx = enc_run(video, mask_indices=ctx_idx)
-            pred = pred_run(ctx, ctx_idx, tgt_idx, mask_group=0)
-            pred_loss = F.l1_loss(pred.float(), tgt)
+        h_norm = F.layer_norm(h.float(), (h.size(-1),))
+
+        group_losses: list[torch.Tensor] = []
+        group_cos_sims: list[torch.Tensor] = []
+        for group_idx, rel in enumerate(relations):
+            tgt = resolve_target(
+                gather_tokens(h_norm, rel.target_indices),
+                stop_gradient=rel.stop_gradient_target,
+            )
+            ctx = enc_run(video, mask_indices=rel.source_indices)
+            pred = pred_run(
+                ctx,
+                rel.source_indices,
+                rel.target_indices,
+                mask_group=group_idx,
+                independent_targets=rel.visibility == "isolated",
+                context_reads_target=rel.context_reads_target,
+            )
+            group_losses.append(F.l1_loss(pred.float(), tgt))
+            group_cos_sims.append(
+                F.cosine_similarity(pred.detach().float(), tgt.detach().float(), dim=-1).mean()
+            )
+        pred_loss = torch.stack(group_losses).mean()
+        if ema is None:
             z_clip = proj_run(h.mean(dim=1))  # (B, D_proj)
             reg_emb = all_gather_with_grad(z_clip) if gather_reg else z_clip
             reg_loss, extra_stats = call_regularizer(objective, reg_emb)
             loss = pred_loss + reg_weight * reg_loss
-        diag_emb = h.detach().float().mean(dim=1)  # (B, D)
+        else:
+            reg_loss = torch.zeros((), device=device, dtype=torch.float32)
+            extra_stats = {}
+            loss = pred_loss
 
-    cos_sim = F.cosine_similarity(pred.detach().float(), tgt.detach().float(), dim=-1).mean()
-    return loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats
+    cos_sim = torch.stack(group_cos_sims).mean()
+    return loss, pred_loss, reg_loss, cos_sim, h.detach().float().mean(dim=1), extra_stats
 
 
 @torch.no_grad()
