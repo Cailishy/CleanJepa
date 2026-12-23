@@ -1,60 +1,69 @@
-# CleanJepa Roadmap
+# CleanJepa 2.0 Roadmap
 
 ## Vision
 
-CleanJepa is a PyTorch research framework for **general representation JEPA** — spanning **image,
-video, and multimodal** self-supervised learning — built to combine **diverse architectures,
-training optimization, engineering optimization, and standardized evaluation** in one clean
-codebase. Action-conditioned latent world models and planning live as a specialized extension on top
-of the same JEPA foundation.
+CleanJepa 2.0 will provide **PyTorch infrastructure for predictive representation learning**.
+Researchers should be able to bring their own models and training loops, express a new
+joint-embedding predictive architecture (JEPA), diagnose what limits learning, and reduce
+the cost of training it.
 
-The developer experience aims for the sweet spot of `timm` and `LeRobot`: fast 1–8 GPU iteration,
-Hub-native pretrained weights (including official I-JEPA, V-JEPA, and V-JEPA 2 checkpoints), and
-apples-to-apples benchmarks — with a clean upgrade path to multi-GPU scaling and custom kernels.
+The core abstraction is a **prediction relation**. It specifies which representations provide
+context, which targets to predict, which conditions are available, and what each prediction can
+see. Together, these relations form a **prediction graph**. The graph describes the task.
+PyTorch modules and tensor operations implement it.
+
+For example, two target regions can share an image context while each prediction sees only
+its own target positions. A loop and a batched operation can both preserve that constraint.
+Letting the targets attend to each other changes the task. CleanJepa should help users check
+this distinction in the outputs and gradients, then measure what each execution costs.
 
 ## Principles
 
-1. **Clean, not black-box**: flat modules, explicit PyTorch training loops (`loss.backward()`,
-   `optimizer.step()`), and typed configs with no hidden Trainer classes or multi-level config
-   inheritance.
-2. **Orthogonal JEPA primitives**: decouple `Modality Encoder` × `Masking / Conditioning` ×
-   `Latent Predictor` × `Target / Anti-Collapse Objective` via lightweight registries so new
-   combinations take one config change, not a new codebase.
-3. **Two-layer dependency policy**: modeling code (`models/`, `masking/`, `regularizers/`,
-   `planners/`) stays strictly pure PyTorch (`torch` only, no `einops` or black-box wrappers),
-   while `pip install cleanjepa` ships lightweight universal infrastructure (`torch`, `safetensors`,
-   `huggingface_hub`, `pyyaml`, `numpy`) so `from_pretrained` and YAML configs work out of the box.
-   Heavy, platform-sensitive, or modality-specific dependencies (`[vision]`, `[video]`,
-   `[multimodal]`, `[wm]`, `[kernels]`, `[logging]`) remain optional extras imported lazily.
-4. **Fair, reproducible evaluation**: every architecture and optimization is judged on unified
-   benchmarks, strong non-trivial baselines (including retrieval/lookup baselines where appropriate),
-   and measured speed and memory numbers.
+1. **Keep the core small.** Represent views, coordinates, groups, and conditions with ordinary
+   tensors. Keep encoders, predictors, objectives, and update rules independently usable.
+   Promote a new abstraction into the core when a second workload needs it.
+2. **Separate information flow, learning, and execution.** Specify what each prediction can
+   observe, where gradients flow, and how parameters change across steps. These constraints
+   determine which operations can be batched, reused, recomputed, or distributed.
+3. **Keep PyTorch in charge.** Users own the data, modules, loss, backward pass, and optimizer
+   step. Analysis and acceleration should work independently, with a readable eager reference.
+4. **Start with a training problem.** Reproduce a failure or measure a bottleneck in a real
+   training run. Isolate it in a small test, then verify the fix in the original workload.
+5. **Measure cost at matched quality.** Report step time and peak memory alongside held-out
+   quality. For training efficiency, compare GPU-hours to reach the same predefined quality
+   threshold and report runs that never reach it.
 
 ## Directions
 
-The roadmap is organized into continuously iterated directions, tracked in GitHub issues:
+Each direction has a question a user should be able to answer about their own model.
+The [1.x tracker](https://github.com/HappyFox001/CleanJepa/issues/131) records the earlier roadmap.
 
-| Direction | Tracking | Covers | A change is done when |
+| Direction | User question | Covers | A change is done when |
 |---|---|---|---|
-| Architectures & Modalities | #131 | Unified image (I-JEPA, LeJEPA), video (V-JEPA, V-JEPA 2), multimodal (image/video-text, VL-JEPA style), world-model extensions, and official `from_pretrained` weight loading | Paper cited in module docstring, composable with registry/config interfaces, and covered by an end-to-end test |
-| Training Optimization & DX | #131 | Typed dataclass/YAML/CLI configs, modular explicit recipes, optimizers and schedules (AdamW, Muon, WSD cooldown, EMA/WD schedules), multi-stage training, collapse diagnostics, Hub UX | Recipes keep explicit training loops and every reported run reproduces from one config/command |
-| Engineering & Systems | #131 | Scalable modality data pipelines (ImageFolder, HF Datasets, WebDataset, video clips, HDF5), compile-friendly masking, BF16/FP8, activation checkpointing, DDP/FSDP2, optional Triton kernels, compiled/CUDA-graph rollouts | Pure-PyTorch fallback + numerical equivalence test + before/after measurements from `recipes/bench_speed.py` |
-| Evaluation Suite | #131 | Track A: representation probes (Linear, Attentive, kNN, Dense, Retrieval, disentanglement); Track B: latent geometry & health; Track C: world models & planning (Grid9 with non-trivial baselines like `LookupPolicy`, `swm`); Track D: systems speed/memory | Protocol defined in code, strong baseline included, and results written in `cleanjepa.result/v1` |
-| Fidelity & Correctness | #131 | Targeted numerical agreement with official implementations (prioritizing official pretrained weight loading), training/resume exactness, checkpoint compatibility | Known-answer or reference-output test, or a regression test that fails on the bug it guards against |
+| Prediction structure | What can each prediction see? | Views, source and target indices, conditions, grouping, causal and spatial visibility | A user-supplied module works in an explicit loop. Perturbing forbidden inputs leaves the relevant predictions unchanged, and a control detects a deliberately introduced dependency. |
+| Learning dynamics | Which signals update each representation? | Loss reductions, statistical axes, shared weights, stop-gradient, frozen targets, moving averages | A small reference calculation checks gradients and parameter updates across steps, including after resume. |
+| Training diagnostics | Why did loss fall while representation quality stalled? | Prediction residuals by target or horizon, feature variance, effective rank, gradient norms, held-out probes | A controlled failure such as constant embeddings is distinguishable from a healthy control even when both have low prediction loss. |
+| Cost analysis | What limits throughput or batch size? | Time, memory, and communication across data loading, encoding, prediction, loss, backward, and updates | A training trace identifies the limiting stage. A cost model predicts how it scales with context length, target count, or horizon. A controlled sweep tests that prediction. |
+| Execution | Which work can we avoid without changing learning? | Batching, shared computation, selective recomputation, distributed statistics, latent rollouts | An optimized path matches reference outputs, gradients, and updates within stated tolerances. A repeatable comparison identifies when it helps and what it costs in memory. |
 
-## Phased Milestones (v0.5 → v1.0)
+## Phased Milestones (toward v2.0)
 
-| Milestone | Focus | Key Deliverables |
+Three workloads guide the design. **Masked prediction** tests visibility and target grouping.
+**Multi-view learning** tests shared encoders and the axes over which statistics are computed.
+**Action-conditioned prediction** tests temporal dependencies and branching futures.
+Each workload should expose a different constraint on the same small core.
+
+| Milestone | Focus | Key deliverables |
 |---|---|---|
-| **v0.5** | Foundation + Image JEPA loop | Typed dataclass/YAML/CLI config layer; orthogonal component registries; image dataset adapters (ImageFolder / HF Datasets / WebDataset); official I-JEPA compatibility (#31, #32) + `from_pretrained`; unified `pretrain_image.py` (I-JEPA, LeJEPA #29, VICReg/RDMReg); Track A Linear & kNN probes; Grid9 `LookupPolicy` baseline (#107) |
-| **v0.6** | Video JEPA + Training Optimization | Video data pipeline + 3D sin-cos/RoPE `VideoViTEncoder`; unified `pretrain_video.py` (V-JEPA / V-JEPA 2) with official weight loading; `optim/` module (Muon, WSD cooldown, EMA/WD schedules, real-time collapse diagnostics); Track A Attentive Probe |
-| **v0.7** | Multimodal JEPA + Systems Acceleration | Image-Text / Video-Text multimodal JEPA (`MultimodalEncoder`, `CrossModalPredictor`, `pretrain_multimodal.py`) + Retrieval / Zero-Shot eval; FSDP2, selective activation checkpointing, optional FP8; `cleanjepa[kernels]` (fused SIGReg/RDMReg, fused RoPE); compiled/CUDA-graph batched world-model rollouts |
-| **v1.0** | Unified Hub Ecosystem + Benchmark Matrix | `cleanjepa/v2` safetensors + `config.json` Hub format (`from_pretrained` / `push_to_hub`, backward-compatible with `v1`); refactored config-driven `train_wm.py`; cross-modality, cross-architecture reference benchmark suite |
+| **1. Express** | Describe the task | Write minimal PyTorch reference loops for all three workloads. Identify shared operations and keep workload-specific choices in the loops. Demonstrate a custom encoder and predictor without changing library code. |
+| **2. Understand** | Diagnose real training runs | Capture a reproducible learning failure and a measured systems bottleneck. Connect each to a specific prediction, gradient path, or operation. Provide a small regression test and a way to reproduce the diagnosis on another model. |
+| **3. Execute** | Optimize a measured bottleneck | Implement one optimization that applies to two workloads. Check numerical equivalence and measure end-to-end step time, peak memory, and the range of shapes where the reference remains preferable. |
+| **4. Release v2.0** | Support independent adoption | A contributor builds a new prediction task with public APIs and their own modules, diagnoses a bottleneck, and compares training cost at matched quality. Document migration from 1.x and verify supported pretrained weights and bundles. |
 
 ## Out of Scope
 
-- Opaque Trainer frameworks or multi-level config inheritance that hide the training loop.
-- General serving infrastructure (HTTP servers, request schedulers, paged-cache multi-tenant engines)
-  or C++/CUDA extensions requiring a local build step.
-- Collecting paper implementations that cannot be compared on a shared benchmark or offer no
-  architectural, training, or systems value.
+- Expanding the method catalog as a goal in itself. A paper implementation should expose a
+  missing capability, provide a correctness reference, or reproduce a training problem.
+- A mandatory graph language, a custom tensor hierarchy, or a trainer that owns the user's loop.
+- General model serving, cluster scheduling, or a replacement for PyTorch's compiler and autograd.
+- Treating a change in visibility, gradient flow, or objective as an equivalent execution speedup.
