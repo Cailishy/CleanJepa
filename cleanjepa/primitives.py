@@ -296,70 +296,30 @@ def shared_prefix_sdpa(
     )
 
 
-def _extract_block_parts(
-    block: nn.Module,
-) -> tuple[nn.Module, nn.Module, nn.Module, int, nn.Module, nn.Module, float] | None:
-    """Return `(norm1, qkv, proj, heads, norm2, mlp, drop)` for a standard pre-norm block."""
-    if isinstance(block, TransformerBlock):
-        return (
-            block.norm1,
-            block.qkv,
-            block.proj,
-            block.heads,
-            block.norm2,
-            block.mlp,
-            float(block.drop),
-        )
-
-    norm1 = getattr(block, "norm1", None)
-    norm2 = getattr(block, "norm2", None)
-    mlp = getattr(block, "mlp", None)
-    if norm1 is None or norm2 is None or mlp is None:
-        return None
-
-    qkv = getattr(block, "qkv", None)
-    proj = getattr(block, "proj", None)
-    heads = getattr(block, "heads", None)
-    drop = getattr(block, "drop", 0.0)
-    if qkv is None or proj is None or heads is None:
-        attn = getattr(block, "attn", None)
-        if attn is None:
-            return None
-        qkv = getattr(attn, "qkv", None)
-        proj = getattr(attn, "proj", None)
-        heads = getattr(attn, "heads", getattr(attn, "num_heads", None))
-        drop = getattr(attn, "drop", getattr(attn, "attn_drop_p", 0.0))
-    if qkv is None or proj is None or heads is None:
-        return None
-    return norm1, qkv, proj, int(heads), norm2, mlp, float(drop)
+def _is_native_transformer_block(block: nn.Module) -> bool:
+    """True iff `block` is an exact `TransformerBlock` without active dropout or forward hooks."""
+    return (
+        type(block) is TransformerBlock
+        and not (block.training and block.drop)
+        and not (block._forward_hooks or block._forward_pre_hooks)
+    )
 
 
-def _run_final_block_suffix(block: nn.Module, x: torch.Tensor, prefix_len: int) -> torch.Tensor:
-    """Run the final Transformer block on `(B_eff, C + S, D)` and return only the `(B_eff, S, D)` suffix.
-
-    Skips dead prefix queries, `proj`, `norm2`, and `mlp` when `block` exposes standard pre-norm
-    submodules and attention dropout is inactive.
-    """
-    parts = _extract_block_parts(block)
-    if parts is not None:
-        norm1, qkv, proj, heads, norm2, mlp, drop = parts
-        if not (block.training and drop > 0.0):
-            B_eff, seq_len, D = x.shape
-            if D % heads != 0:
-                raise ValueError(f"Embedding dim {D} must be divisible by heads {heads}.")
-            dh = D // heads
-            h = norm1(x)
-            qkv_all = qkv(h).reshape(B_eff, seq_len, 3, heads, dh).permute(2, 0, 3, 1, 4)
-            q, k, v = qkv_all.unbind(0)
-            attn_suffix = F.scaled_dot_product_attention(q[:, :, prefix_len:], k, v)
-            suffix_len = seq_len - prefix_len
-            out = x[:, prefix_len:] + proj(
-                attn_suffix.transpose(1, 2).reshape(B_eff, suffix_len, D)
-            )
-            return out + mlp(norm2(out))
-    if isinstance(block, TransformerBlock):
-        return block(x, output_start=prefix_len)
-    return block(x)[:, prefix_len:]
+def _run_final_block_suffix(
+    block: TransformerBlock, x: torch.Tensor, prefix_len: int
+) -> torch.Tensor:
+    """Run a native final `TransformerBlock` on `(B_eff, C + S, D)` and return `(B_eff, S, D)`."""
+    B_eff, seq_len, D = x.shape
+    heads = block.heads
+    if D % heads != 0:
+        raise ValueError(f"Embedding dim {D} must be divisible by heads {heads}.")
+    qkv = block.qkv(block.norm1(x)).reshape(B_eff, seq_len, 3, heads, D // heads)
+    q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+    attn = F.scaled_dot_product_attention(q[:, :, prefix_len:], k, v)
+    out = x[:, prefix_len:] + block.proj(
+        attn.transpose(1, 2).reshape(B_eff, seq_len - prefix_len, D)
+    )
+    return out + block.mlp(block.norm2(out))
 
 
 def execute_branch_transformer(
@@ -394,8 +354,8 @@ def execute_branch_transformer(
       `(B, C + K * M, D)` and slices branch outputs `(B, K, M, D)`.
 
     Args:
-        blocks: Sequence of Transformer blocks (`TransformerBlock` or duck-typed pre-norm blocks
-            exposing `norm1, qkv, proj, heads, norm2, mlp` directly or via `attn`).
+        blocks: Sequence of Transformer blocks. Native `TransformerBlock` stacks without active
+            dropout or forward hooks use optimized paths; all other stacks execute eagerly.
         prefix: `(B, C, D)` shared context / prefix tokens.
         branches: `(B, K, M, D)` target / branch tokens.
         visibility: `"isolated"`, `"causal"`, or `"full"` (ignored when `plan` is provided).
@@ -456,6 +416,27 @@ def execute_branch_transformer(
     num_blocks = len(blocks)
     if num_blocks == 0 or B == 0 or K == 0 or M == 0:
         out = branches
+    elif not all(_is_native_transformer_block(b) for b in blocks):
+        if vis == "full":
+            flat_b = branches.reshape(B, K * M, D)
+            x = torch.cat([prefix, flat_b], dim=1) if C > 0 else flat_b
+            for block in blocks:
+                x = block(x)
+            out = x[:, C:].reshape(B, K, M, -1)
+        else:
+            mask = None
+            if not ctx_reads_tgt:
+                mask = _packed_prefix_branch_mask(
+                    C, 1, M, causal_prefix=causal_prefix,
+                    causal_branches=causal_branches, device=prefix.device,
+                )
+            outs = []
+            for k in range(K):
+                x = torch.cat([prefix, branches[:, k]], dim=1) if C > 0 else branches[:, k]
+                for block in blocks:
+                    x = block(x) if mask is None else block(x, attn_mask=mask)
+                outs.append(x[:, C:])
+            out = torch.stack(outs, dim=1)
     elif not ctx_reads_tgt and vis in ("isolated", "causal"):
         KM = K * M
         L = C + KM
@@ -480,18 +461,8 @@ def execute_branch_transformer(
             else branches.reshape(B, KM, D)
         )
         for layer_idx, block in enumerate(blocks):
-            parts = _extract_block_parts(block)
-            if parts is None:
-                raise TypeError(
-                    f"Shared-prefix execution requires pre-norm blocks exposing "
-                    f"(norm1, qkv, proj, heads, norm2, mlp), got {type(block).__name__}."
-                )
-            norm1, qkv, proj, heads, norm2, mlp, drop = parts
-            if block.training and drop > 0.0:
-                raise ValueError(
-                    "Shared-prefix execution does not support non-zero attention dropout in "
-                    f"training mode (block {layer_idx} has drop={drop})."
-                )
+            norm1, qkv, proj = block.norm1, block.qkv, block.proj
+            heads, norm2, mlp = block.heads, block.norm2, block.mlp
             if D % heads != 0:
                 raise ValueError(f"Embedding dim {D} must be divisible by heads {heads}.")
             dh = D // heads

@@ -513,6 +513,87 @@ def test_execute_branch_transformer_token_counts_verify_prefix_reuse_and_final_s
     assert _count_mlp_tokens("full", True) == [B * (C + K * M), B * K * M]
 
 
+_BRANCH_MODES = [("isolated", False), ("causal", False), ("isolated", True), ("full", True)]
+
+
+class _ScaledTransformerBlock(TransformerBlock):
+    def __init__(self, dim: int, heads: int) -> None:
+        super().__init__(dim, heads=heads, mlp_ratio=2.0)
+        self.scale = nn.Parameter(torch.linspace(0.7, 1.3, dim))
+
+    def forward(self, x: torch.Tensor, attn_mask: torch.Tensor | None = None) -> torch.Tensor:
+        return super().forward(x, attn_mask) * self.scale
+
+
+@pytest.mark.parametrize("vis,crt", _BRANCH_MODES)
+@pytest.mark.parametrize("mixed", [False, True])
+def test_execute_branch_transformer_subclass_grad(vis: str, crt: bool, mixed: bool) -> None:
+    torch.manual_seed(7)
+    B, C, K, M, D = 2, 5, 3, 4, 16
+    s0, s1 = _ScaledTransformerBlock(D, 4), _ScaledTransformerBlock(D, 4)
+    blocks = nn.ModuleList(
+        [TransformerBlock(D, 4, 2.0), s1, TransformerBlock(D, 4, 2.0)] if mixed else [s0, s1]
+    )
+    norm, out_proj = nn.LayerNorm(D), nn.Linear(D, 12)
+    p, b = torch.randn(B, C, D, requires_grad=True), torch.randn(B, K, M, D, requires_grad=True)
+    tgt = torch.randn(B, K, M, 12)
+    tracked = [*blocks.parameters(), *norm.parameters(), *out_proj.parameters(), p, b]
+    kw = dict(visibility=vis, context_reads_target=crt, norm=norm, out_proj=out_proj)
+
+    def _eval(out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return out, F.mse_loss(out, tgt)
+
+    assert check_step_equivalence(
+        lambda: _eval(_reference_k_loop_transformer(blocks, p, b, **kw)),
+        lambda: _eval(execute_branch_transformer(blocks, p, b, backend="packed", **kw)),
+        tracked, atol=1e-6, rtol=1e-5,
+    ).passed
+    F.mse_loss(execute_branch_transformer(blocks, p, b, backend="sdpa", **kw), tgt).backward()
+    checked = [s1] if mixed else [s0, s1]
+    assert all(s.scale.grad is not None and s.scale.grad.abs().max() > 0 for s in checked)
+
+
+@pytest.mark.parametrize("vis,crt", _BRANCH_MODES)
+def test_execute_branch_transformer_active_dropout_matched_rng(vis: str, crt: bool) -> None:
+    torch.manual_seed(8)
+    B, C, K, M, D = 2, 5, 3, 4, 16
+    blocks = nn.ModuleList(TransformerBlock(D, 4, 2.0, dropout=0.25) for _ in range(2)).train()
+    p, b = torch.randn(B, C, D, requires_grad=True), torch.randn(B, K, M, D, requires_grad=True)
+    tgt = torch.randn(B, K, M, D)
+    kw = dict(visibility=vis, context_reads_target=crt)
+
+    def _run(use_opt: bool, seed: int = 123) -> tuple[torch.Tensor, torch.Tensor]:
+        torch.manual_seed(seed)
+        out = (
+            execute_branch_transformer(blocks, p, b, backend="packed", **kw)
+            if use_opt else _reference_k_loop_transformer(blocks, p, b, **kw)
+        )
+        return out, F.mse_loss(out, tgt)
+
+    assert check_step_equivalence(
+        lambda: _run(False), lambda: _run(True), [*blocks.parameters(), p, b], atol=1e-6, rtol=1e-5
+    ).passed
+    assert not torch.allclose(_run(True, 123)[0], _run(True, 124)[0])
+
+
+def test_execute_branch_transformer_hooks_and_nomask_blocks() -> None:
+    torch.manual_seed(9)
+    B, C, K, M, D = 2, 4, 3, 3, 16
+    blocks = nn.ModuleList(TransformerBlock(D, 4, 2.0) for _ in range(2))
+    p, b = torch.randn(B, C, D), torch.randn(B, K, M, D)
+    seen: list[int] = []
+    blocks[0].register_forward_pre_hook(lambda _m, x: (seen.append(0), (x[0] * 1.1,))[1])
+    blocks[1].register_forward_hook(lambda _m, _i, y: (seen.append(1), y * 0.9)[1])
+    kw = dict(visibility="isolated", context_reads_target=False)
+    out = execute_branch_transformer(blocks, p, b, backend="packed", **kw)
+    assert seen == [0, 1] * K
+    torch.testing.assert_close(out, _reference_k_loop_transformer(blocks, p, b, **kw))
+    lin = nn.Linear(D, D)
+    for vis in ("full", "isolated"):
+        out_lin = execute_branch_transformer([lin], p, b, visibility=vis, context_reads_target=True)
+        torch.testing.assert_close(out_lin, lin(b))
+
+
 def test_gather_tokens_resolve_target_and_encode_once_and_gather() -> None:
     # Known-answer 2D and 3D token gathering.
     tokens = torch.arange(2 * 5 * 3, dtype=torch.float32).reshape(2, 5, 3)
