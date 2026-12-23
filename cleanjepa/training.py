@@ -414,7 +414,7 @@ def warmup_cosine(total_steps: int, warmup_steps: int) -> Callable[[int], float]
     def lr_lambda(step: int) -> float:
         if step < warmup_steps:
             return (step + 1) / warmup_steps
-        progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+        progress = min(max((step - warmup_steps) / max(1, total_steps - warmup_steps), 0.0), 1.0)
         return 0.5 * (1.0 + math.cos(math.pi * progress))
 
     return lr_lambda
@@ -611,6 +611,61 @@ def full_optimizer_state_dict(optimizer: torch.optim.Optimizer) -> dict[str, Any
     if not _has_dtensor_in_obj(raw):
         return raw
     return _gather_dtensors(raw)
+
+
+def _distribute_tensor_like(tensor: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Reshard a plain tensor onto `target`'s DTensor mesh and placements."""
+    try:
+        from torch.distributed.tensor import distribute_tensor
+    except ImportError:
+        from torch.distributed._tensor import distribute_tensor  # type: ignore[no-redef]
+
+    return distribute_tensor(
+        tensor.to(device=target.device, dtype=target.dtype),
+        target.device_mesh,
+        target.placements,
+    )
+
+
+def load_optimizer_state_dict(
+    optimizer: torch.optim.Optimizer, state_dict: dict[str, Any]
+) -> None:
+    """Load an optimizer `state_dict`, resharding plain tensors onto FSDP2 `DTensor` parameters.
+
+    Inverse of `full_optimizer_state_dict`: delegates to `optimizer.load_state_dict` when no
+    optimizer parameter is sharded, and distributes full state tensors matching each sharded
+    parameter's global shape back onto its `(device_mesh, placements)` under FSDP2.
+    """
+    params = [p for group in optimizer.param_groups for p in group["params"]]
+    if not any(hasattr(p, "full_tensor") for p in params):
+        optimizer.load_state_dict(state_dict)
+        return
+
+    param_by_id: dict[int, torch.Tensor] = {}
+    for saved_group, cur_group in zip(
+        state_dict.get("param_groups", ()), optimizer.param_groups, strict=True
+    ):
+        for pid, param in zip(saved_group["params"], cur_group["params"], strict=True):
+            param_by_id[int(pid)] = param
+
+    resharded_state: dict[Any, Any] = {}
+    for pid, entry in state_dict.get("state", {}).items():
+        param = param_by_id.get(int(pid))
+        if param is not None and hasattr(param, "full_tensor") and isinstance(entry, dict):
+            resharded_state[pid] = {
+                k: (
+                    _distribute_tensor_like(v, param)
+                    if isinstance(v, torch.Tensor)
+                    and not hasattr(v, "full_tensor")
+                    and v.ndim > 0
+                    and v.shape == param.shape
+                    else v
+                )
+                for k, v in entry.items()
+            }
+        else:
+            resharded_state[pid] = entry
+    optimizer.load_state_dict({**state_dict, "state": resharded_state})
 
 
 def wrap_distributed(

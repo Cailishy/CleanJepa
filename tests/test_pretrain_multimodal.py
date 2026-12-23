@@ -733,3 +733,30 @@ def test_pretrain_multimodal_learnable_temp_train_and_exact_resume(tmp_path: Pat
                 },
             )
         )
+
+
+def test_sync_and_clip_grads_syncs_logit_scale_and_matches_joint_clip(monkeypatch) -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    p_model = torch.nn.Parameter(torch.zeros(2))
+    p_model.grad = torch.tensor([3.0, 0.0])
+    scale_mod = mod.LogitScale(0.07)
+    scale_mod.logit_scale.grad = torch.tensor(4.0)
+
+    reduced: list[tuple[torch.Tensor, object]] = []
+
+    def _fake_all_reduce(tensor: torch.Tensor, op: object = None) -> None:
+        reduced.append((tensor.clone(), op))
+        tensor.mul_(0.5)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", _fake_all_reduce)
+    # After all_reduce halves 4.0 -> 2.0, joint norm is hypot(3.0, 2.0) = sqrt(13) ~= 3.60555.
+    # Clipping at max_norm=1.0 scales both gradients by 1 / (sqrt(13) + 1e-6).
+    norm = mod._sync_and_clip_grads(
+        [p_model], scale_mod, max_norm=1.0, distributed=True, fsdp2=True
+    )
+    expected_norm = math.hypot(3.0, 2.0)
+    assert len(reduced) == 1 and reduced[0][1] == torch.distributed.ReduceOp.AVG
+    assert norm == pytest.approx(expected_norm, rel=1e-6)
+    expected_coef = 1.0 / (expected_norm + 1e-6)
+    assert p_model.grad.tolist() == pytest.approx([3.0 * expected_coef, 0.0], rel=1e-6)
+    assert float(scale_mod.logit_scale.grad.item()) == pytest.approx(2.0 * expected_coef, rel=1e-6)

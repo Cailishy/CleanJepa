@@ -113,6 +113,7 @@ from cleanjepa.training import (
     export_pretrained_bundle,
     full_optimizer_state_dict,
     full_state_dict,
+    load_optimizer_state_dict,
     make_lr_schedule,
     prepare_save_dir,
     prune_checkpoints,
@@ -316,6 +317,44 @@ class LogitScale(nn.Module):
         """Return FP32 effective temperature ``1 / exp(clamp(logit_scale, max=log(100)))``."""
         clamped = self.logit_scale.float().clamp(max=MAX_LOGIT_SCALE)
         return 1.0 / clamped.exp()
+
+
+def _sync_and_clip_grads(
+    model_params: Sequence[torch.Tensor],
+    logit_scale_mod: LogitScale | None,
+    max_norm: float,
+    *,
+    distributed: bool,
+    fsdp2: bool,
+) -> float:
+    """Sync standalone `LogitScale` gradients across ranks and clip norms without mixing DTensor."""
+    if distributed and logit_scale_mod is not None and logit_scale_mod.logit_scale.grad is not None:
+        torch.distributed.all_reduce(
+            logit_scale_mod.logit_scale.grad, op=torch.distributed.ReduceOp.AVG
+        )
+    if fsdp2 and logit_scale_mod is not None:
+        scale_params = [p for p in logit_scale_mod.parameters() if p.grad is not None]
+        gn_m = torch.nn.utils.clip_grad_norm_(model_params, float("inf"))
+        gn_m_val = float((gn_m.full_tensor() if hasattr(gn_m, "full_tensor") else gn_m).item())
+        gn_s_val = (
+            float(torch.nn.utils.clip_grad_norm_(scale_params, float("inf")).item())
+            if scale_params
+            else 0.0
+        )
+        total_norm = math.hypot(gn_m_val, gn_s_val)
+        if math.isfinite(max_norm) and total_norm > max_norm:
+            coef = max_norm / (total_norm + 1e-6)
+            for param in (*model_params, *scale_params):
+                if param.grad is not None:
+                    param.grad.mul_(coef)
+        return total_norm
+    params = (
+        [*model_params, *logit_scale_mod.parameters()]
+        if logit_scale_mod is not None
+        else list(model_params)
+    )
+    gn = torch.nn.utils.clip_grad_norm_(params, max_norm)
+    return float((gn.full_tensor() if hasattr(gn, "full_tensor") else gn).item())
 
 
 def _effective_align_temp(
@@ -744,10 +783,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             [model, logit_scale_mod] if logit_scale_mod is not None else model
         )
         optimizer = build_optimizer(opt_modules, cfg.optim, device=device)
-        trainable_params = [p for group in optimizer.param_groups for p in group["params"]]
+        model_params = [p for p in model.parameters() if p.requires_grad]
         scaler = torch.amp.GradScaler("cuda") if use_scaler else None
         if resume_ckpt is not None:
-            optimizer.load_state_dict(resume_ckpt["optimizer"])
+            load_optimizer_state_dict(optimizer, resume_ckpt["optimizer"])
             if scaler is not None and "scaler" in resume_ckpt:
                 scaler.load_state_dict(resume_ckpt["scaler"])
 
@@ -831,22 +870,27 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
 
                 optimizer.zero_grad(set_to_none=True)
+                max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
                 if scaler is not None and scaler.is_enabled():
                     scaler.scale(loss).backward()
                     scaler.unscale_(optimizer)
-                    max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
-                    gn = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
-                    grad_norm = float(
-                        (gn.full_tensor() if hasattr(gn, "full_tensor") else gn).item()
+                    grad_norm = _sync_and_clip_grads(
+                        model_params,
+                        logit_scale_mod,
+                        max_norm,
+                        distributed=distributed,
+                        fsdp2=(distributed and dist_strategy == "fsdp2"),
                     )
                     scaler.step(optimizer)
                     scaler.update()
                 else:
                     loss.backward()
-                    max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
-                    gn = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
-                    grad_norm = float(
-                        (gn.full_tensor() if hasattr(gn, "full_tensor") else gn).item()
+                    grad_norm = _sync_and_clip_grads(
+                        model_params,
+                        logit_scale_mod,
+                        max_norm,
+                        distributed=distributed,
+                        fsdp2=(distributed and dist_strategy == "fsdp2"),
                     )
                     optimizer.step()
 

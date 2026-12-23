@@ -82,6 +82,9 @@ def test_warmup_cosine_known_values():
     assert [f(0), f(1)] == [0.5, 1.0]
     assert f(2) == 1.0 and f(10) == pytest.approx(0.0, abs=1e-12)
     assert f(6) == pytest.approx(0.5 * (1 + math.cos(math.pi * 4 / 8)))
+    # Steps past total_steps clamp to 0 instead of bouncing back up along the cosine period.
+    assert f(14) == pytest.approx(0.0, abs=1e-12)
+    assert f(18) == pytest.approx(0.0, abs=1e-12)
 
 
 def test_resolve_amp_documented_modes_on_cpu_and_cuda():
@@ -274,6 +277,50 @@ def test_wrap_distributed_unwrap_and_export_pretrained_bundle(tmp_path):
     torch.save({"optimizer": gathered_opt}, opt_ckpt)
     loaded_opt = torch.load(opt_ckpt, map_location="cpu", weights_only=True)
     assert torch.equal(loaded_opt["optimizer"]["state"][0]["exp_avg"], torch.ones(4, 4))
+
+    # load_optimizer_state_dict delegates directly for plain optimizers and reshards FSDP2 states.
+    from cleanjepa import training as training_mod
+    from cleanjepa.training import load_optimizer_state_dict
+
+    load_optimizer_state_dict(plain_opt, plain_sd)
+
+    class _ShardedParam(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data: torch.Tensor):
+            obj = torch.Tensor._make_subclass(cls, data, require_grad=True)
+            obj.device_mesh = "fake_mesh"
+            obj.placements = ("shard0",)
+            return obj
+
+        def full_tensor(self) -> torch.Tensor:
+            return self.as_subclass(torch.Tensor)
+
+    sharded_p = _ShardedParam(torch.zeros(4, 4))
+    captured: dict[str, object] = {}
+
+    class _RecordingOpt:
+        param_groups = [{"params": [sharded_p]}]
+
+        def load_state_dict(self, sd):
+            captured["sd"] = sd
+
+    redistributed: list[tuple[tuple[int, ...], str, tuple[str, ...]]] = []
+
+    def _fake_distribute(tensor: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        redistributed.append((tuple(tensor.shape), target.device_mesh, target.placements))
+        return _FakeDTensor(tensor)  # type: ignore[return-value]
+
+    orig_dist = training_mod._distribute_tensor_like
+    training_mod._distribute_tensor_like = _fake_distribute  # type: ignore[assignment]
+    try:
+        load_optimizer_state_dict(_RecordingOpt(), loaded_opt["optimizer"])  # type: ignore[arg-type]
+    finally:
+        training_mod._distribute_tensor_like = orig_dist  # type: ignore[assignment]
+    assert redistributed == [((4, 4), "fake_mesh", ("shard0",)), ((4, 4), "fake_mesh", ("shard0",))]
+    rec_state = captured["sd"]["state"][0]  # type: ignore[index]
+    assert isinstance(rec_state["exp_avg"], _FakeDTensor)
+    assert isinstance(rec_state["exp_avg_sq"], _FakeDTensor)
+    assert torch.equal(rec_state["step"], torch.tensor(3.0))
 
     # Rank-safe export_pretrained_bundle: non-zero rank does not write; rank 0 round-trips cleanly.
     cfg = EncoderConfig(
