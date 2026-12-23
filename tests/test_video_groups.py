@@ -92,7 +92,7 @@ def test_two_group_reference_gradients_calls_weighting_and_mask_tokens() -> None
     # EMA call counts: 1 teacher, 2 context, 2 predictor passes with mask_group=[0, 1].
     counts, pred_groups = [0, 0], []
     hooks = [
-        _count(ema, counts, 0), _count(enc, counts, 1),
+        _count(ema, counts, 0), _count(enc.blocks[0], counts, 1),
         pred.register_forward_pre_hook(
             lambda _m, _a, kw: pred_groups.append(kw["mask_group"]), with_kwargs=True
         ),
@@ -142,7 +142,7 @@ def test_two_group_reference_gradients_calls_weighting_and_mask_tokens() -> None
     assert torch.allclose(g_mt[0], pred_p.mask_token.grad[0], atol=1e-6, rtol=0.0)
     assert not torch.allclose(g_mt[1], pred_p.mask_token.grad[1], atol=1e-4)
     proj, reg, ne = MLPProjector(32, 16, hidden_dim=32), SIGReg(num_proj=32), [0, 0, 0]
-    for i, m in enumerate((enc_p, proj, reg)):
+    for i, m in enumerate((enc_p.blocks[0], proj, reg)):
         _count(m, ne, i)
     torch.manual_seed(0)
     ne_l, ne_p, ne_r, *_ = _fwd(

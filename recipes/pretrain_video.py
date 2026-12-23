@@ -351,6 +351,14 @@ def video_forward_loss(
             h = enc_run(video)  # (B, N, D)
         h_norm = F.layer_norm(h.float(), (h.size(-1),))
 
+        ctx_list: list[torch.Tensor] | None = None
+        if len(relations) > 1:
+            from cleanjepa import MaskedPredictor, VideoViTEncoder
+
+            raw_enc, raw_pred = unwrap_model(enc_run), unwrap_model(pred_run)
+            if type(raw_enc) is VideoViTEncoder and type(raw_pred) is MaskedPredictor:
+                ctx_list = enc_run(video, mask_indices=[rel.source_indices for rel in relations])
+
         group_losses: list[torch.Tensor] = []
         group_cos_sims: list[torch.Tensor] = []
         for group_idx, rel in enumerate(relations):
@@ -358,7 +366,10 @@ def video_forward_loss(
                 gather_tokens(h_norm, rel.target_indices),
                 stop_gradient=rel.stop_gradient_target,
             )
-            ctx = enc_run(video, mask_indices=rel.source_indices)
+            if ctx_list is not None:
+                ctx = ctx_list[group_idx]
+            else:
+                ctx = enc_run(video, mask_indices=rel.source_indices)
             pred = pred_run(
                 ctx,
                 rel.source_indices,

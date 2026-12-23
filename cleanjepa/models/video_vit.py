@@ -11,6 +11,7 @@ Papers:
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import torch
 from torch import nn
@@ -290,25 +291,52 @@ class VideoViTEncoder(nn.Module):
     def forward(
         self,
         video: torch.Tensor,
-        mask_indices: torch.Tensor | None = None,
+        mask_indices: torch.Tensor | Sequence[torch.Tensor] | None = None,
         n_last_blocks: int = 1,
-    ) -> torch.Tensor:
-        """Encode video clips of shape (B, C, T, H, W) -> (B, M, D).
+    ) -> torch.Tensor | list[torch.Tensor]:
+        """Encode video clips of shape (B, C, T, H, W) -> (B, M, D) or list[(B, M_g, D)].
 
         Args:
             video: (B, C, T, H, W) tensor.
-            mask_indices: Optional (B, M) indices of visible 3D tubelet tokens to keep.
+            mask_indices: Optional (B, M) visible 3D tubelet indices, or a non-empty sequence of
+                (B, M_g) masks sharing one tubelet/position embedding with independent attention.
             n_last_blocks: Concatenate the last k normalized blocks, widening D to k * D.
 
         Returns:
-            (B, M, D) tokens (`M = N` without `mask_indices`); register tokens are never returned.
+            (B, M, D) tokens (`M = N` without `mask_indices`), or a list of (B, M_g, D) tensors
+            for a mask sequence; register tokens are never returned.
         """
+        mask_list: list[torch.Tensor] | None = None
+        if mask_indices is not None and not isinstance(mask_indices, torch.Tensor):
+            if not isinstance(mask_indices, (list, tuple)) and (
+                isinstance(mask_indices, (str, bytes)) or not isinstance(mask_indices, Sequence)
+            ):
+                raise TypeError(
+                    f"Expected Tensor or mask sequence, got {type(mask_indices).__name__}"
+                )
+            mask_list = list(mask_indices)
+            if not mask_list:
+                raise ValueError("mask_indices sequence must be non-empty")
+            for i, m in enumerate(mask_list):
+                if not isinstance(m, torch.Tensor) or m.ndim != 2 or m.size(0) != video.size(0):
+                    raise ValueError(
+                        f"mask_indices[{i}] must be a 2D tensor with batch size {video.size(0)}"
+                    )
+
         tokens = self.tubelet_embed(video)  # (B, D, T_p, H_p, W_p)
-        _, _, t_grid, h_grid, w_grid = tokens.shape
+        grid_size = (tokens.size(2), tokens.size(3), tokens.size(4))
         x = tokens.flatten(2).transpose(1, 2)  # (B, N, D)
         if self.pos_embed is not None:
             x = x + self.pos_embed
 
+        if mask_list is not None:
+            return [self._encode_visible(x, grid_size, m, n_last_blocks) for m in mask_list]
+        return self._encode_visible(x, grid_size, mask_indices, n_last_blocks)
+
+    def _encode_visible(
+        self, x: torch.Tensor, grid_size: tuple[int, int, int],
+        mask_indices: torch.Tensor | None, n_last_blocks: int,
+    ) -> torch.Tensor:
         if mask_indices is not None:
             idx = mask_indices.unsqueeze(-1).expand(-1, -1, self.embed_dim)
             x = torch.gather(x, dim=1, index=idx)
@@ -317,7 +345,7 @@ class VideoViTEncoder(nn.Module):
         if self.pos_embed_type == "rope":
             rope = rope_cos_sin_3d(
                 self.embed_dim // self.heads,
-                (t_grid, h_grid, w_grid),
+                grid_size,
                 device=x.device,
                 mask_indices=mask_indices,
                 theta=self.rope_theta,
