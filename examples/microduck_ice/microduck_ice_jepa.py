@@ -171,11 +171,16 @@ class ProprioJEPASidecar:
             self.surprise_ema[env_ids] = 0.0
 
     @torch.no_grad()
-    def observe(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def observe(
+        self, obs: torch.Tensor, *, update_ema: bool = True
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encode current observation and compute one-step prediction surprise.
 
         Args:
             obs: `(B, obs_dim)` raw proprioceptive observations.
+            update_ema: Commit the updated EMA to `self.surprise_ema`. Pass `False` when peeking
+                at a boundary observation (e.g. GAE value bootstrapping) that will be observed again
+                at the start of the next rollout.
 
         Returns:
             Tuple `(obs_norm, z_cur, err_vec, surprise, surprise_ema)` with shapes
@@ -192,10 +197,12 @@ class ProprioJEPASidecar:
         err_vec = torch.where(ready[:, None], z_cur - z_pred, torch.zeros_like(z_cur))
         surprise = torch.where(ready, err_vec.norm(dim=-1) / self.tau99, torch.zeros_like(self.surprise_ema))
         a = self.ema_alpha
-        self.surprise_ema = torch.where(
+        next_ema = torch.where(
             ready, (1.0 - a) * self.surprise_ema + a * surprise, torch.zeros_like(self.surprise_ema)
         )
-        return obs_norm, z_cur, err_vec, surprise, self.surprise_ema
+        if update_ema:
+            self.surprise_ema = next_ema
+        return obs_norm, z_cur, err_vec, surprise, next_ema
 
     def push(self, z_cur: torch.Tensor, action: torch.Tensor) -> None:
         """Append `(z_cur, action)` to the rolling window after choosing `action`."""
@@ -331,8 +338,10 @@ def train_proprio_jepa(
     n_envs, seq_len, obs_dim = obs_norm.shape
     action_dim = act_all.size(-1)
     window_len = history_size + 1
-    if seq_len <= window_len:
-        raise ValueError(f"Trajectory length T={seq_len} must exceed history_size + 1 = {window_len}")
+    if n_envs < 2:
+        raise ValueError(f"Need at least 2 trajectories for train/val split, got {n_envs}")
+    if seq_len < window_len:
+        raise ValueError(f"Trajectory length T={seq_len} must be >= history_size + 1 = {window_len}")
 
     n_val = max(1, min(32, n_envs // 8))
     obs_tr, act_tr = obs_norm[:-n_val], act_all[:-n_val]
@@ -362,7 +371,7 @@ def train_proprio_jepa(
             pg["lr"] = lr
 
         env_idx = torch.randint(0, obs_tr.size(0), (batch_size,), device=device)
-        t_start = torch.randint(0, seq_len - window_len, (batch_size,), device=device)
+        t_start = torch.randint(0, seq_len - window_len + 1, (batch_size,), device=device)
         o_win = obs_tr[env_idx[:, None], t_start[:, None] + offs[None, :]]  # (B, H+1, obs_dim)
         a_win = act_tr[env_idx[:, None], t_start[:, None] + offs[None, :]]  # (B, H+1, A)
 
@@ -448,17 +457,19 @@ def _set_friction(
     mu_floor: float | torch.Tensor,
     mu_left: float | None = None,
     mu_right: float | None = None,
+    env_ids: torch.Tensor | None = None,
 ) -> None:
-    """Override MuJoCo Warp sliding/torsional/rolling friction across environments."""
+    """Override MuJoCo Warp sliding/torsional/rolling friction across all or selected environments."""
     f = env.sim.model.geom_friction.clone()
+    rows = slice(None) if env_ids is None else env_ids
     mu = mu_floor[:, None] if isinstance(mu_floor, torch.Tensor) else mu_floor
-    f[:, :, 0] = mu
-    f[:, :, 1] = mu * 0.005
-    f[:, :, 2] = mu * 0.0001
+    f[rows, :, 0] = mu
+    f[rows, :, 1] = mu * 0.005
+    f[rows, :, 2] = mu * 0.0001
     if mu_left is not None:
-        f[:, LEFT_FOOT_GEOM, 0] = mu_left
+        f[rows, LEFT_FOOT_GEOM, 0] = mu_left
     if mu_right is not None:
-        f[:, RIGHT_FOOT_GEOM, 0] = mu_right
+        f[rows, RIGHT_FOOT_GEOM, 0] = mu_right
     env.sim.model.geom_friction[:] = f
 
 
@@ -625,18 +636,21 @@ def cmd_train_adapter(args: argparse.Namespace) -> None:
     body = torch.zeros(n_envs, 6, device=dev)
     tw = torch.zeros(n_envs, 3, device=dev)
 
-    def sample_terrains() -> None:
-        u = torch.rand(n_envs, device=dev)
+    def sample_terrains(ids: torch.Tensor | None = None) -> None:
+        n = n_envs if ids is None else ids.numel()
+        if n == 0:
+            return
+        u = torch.rand(n, device=dev)
         mu = torch.where(
             u < 0.70,
-            torch.empty(n_envs, device=dev).uniform_(0.06, 0.16),
+            torch.empty(n, device=dev).uniform_(0.06, 0.16),
             torch.where(
                 u < 0.85,
-                torch.empty(n_envs, device=dev).uniform_(0.16, 0.35),
-                torch.empty(n_envs, device=dev).uniform_(0.80, 1.20),
+                torch.empty(n, device=dev).uniform_(0.16, 0.35),
+                torch.empty(n, device=dev).uniform_(0.80, 1.20),
             ),
         )
-        _set_friction(env, mu)
+        _set_friction(env, mu, env_ids=ids)
 
     def reset_subset(ids: torch.Tensor) -> None:
         if ids.numel() == 0:
@@ -717,8 +731,7 @@ def cmd_train_adapter(args: argparse.Namespace) -> None:
                 if done.any():
                     d_ids = done.nonzero(as_tuple=False).squeeze(-1)
                     reset_subset(d_ids)
-                    if it % 5 == 0:
-                        sample_terrains()
+                    sample_terrains(d_ids)
                     bench.set_commands(tw, body)
                     next_obs[d_ids] = bench.refresh_obs()["actor"][d_ids]
                     sidecar.reset(d_ids)
@@ -726,7 +739,7 @@ def cmd_train_adapter(args: argparse.Namespace) -> None:
                 obs = next_obs
 
         with torch.no_grad():
-            o_n, z_cur, err_vec, s_cur, s_ema = sidecar.observe(obs)
+            o_n, z_cur, err_vec, s_cur, s_ema = sidecar.observe(obs, update_ema=False)
             _, _, last_val = adapter(JEPAResidualPolicy.build_features(o_n, z_cur, err_vec, s_cur, s_ema))
             adv = torch.zeros_like(b_rew)
             gae = torch.zeros(n_envs, device=dev)

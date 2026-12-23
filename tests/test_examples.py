@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 import torch
 
 EXAMPLE_PATH = Path(__file__).resolve().parent.parent / "examples" / "microduck_ice" / "microduck_ice_jepa.py"
@@ -104,16 +106,25 @@ def test_streaming_sidecar_warmup_exact_surprise_and_reset() -> None:
         torch.testing.assert_close(s_ema, torch.zeros(2))
         sidecar.push(z_cur, torch.randn(2, act_dim))
 
-    # Next tick (step == history_size): compare against manual world-model prediction
+    # Next tick (step == history_size): peeking with update_ema=False must return the exact
+    # next EMA without mutating sidecar.surprise_ema (avoids double-updating at GAE bootstrap).
     o_next = torch.randn(2, obs_dim)
+    _, z_peek, err_peek, s_peek, ema_peek = sidecar.observe(o_next, update_ema=False)
+    torch.testing.assert_close(sidecar.surprise_ema, torch.zeros(2))
+
     _, z_cur, err_vec, s_cur, s_ema = sidecar.observe(o_next)
     with torch.no_grad():
         z_pred_ref = wm.predict(sidecar.z_hist, wm.encode_actions(sidecar.a_hist))[:, -1]
     expected_err = z_cur - z_pred_ref
     expected_s = expected_err.norm(dim=-1) / tau99
+    torch.testing.assert_close(z_peek, z_cur, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(err_peek, expected_err, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(s_peek, expected_s, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(ema_peek, 0.5 * expected_s, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(err_vec, expected_err, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(s_cur, expected_s, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(s_ema, 0.5 * expected_s, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(sidecar.surprise_ema, s_ema, atol=0.0, rtol=0.0)
 
     # Partial reset clears only env 0
     sidecar.reset(torch.tensor([0]))
@@ -166,3 +177,57 @@ def test_ice_soccer_body_frame_and_phase_features() -> None:
     for sub in ("train-soccer", "eval", "render"):
         args = parser.parse_args([sub, "--microduck-rl", "/tmp/microduck_rl"])
         assert args.cmd == sub
+
+
+def test_proprio_jepa_exact_window_length_and_min_trajectories() -> None:
+    """train_proprio_jepa accepts T == history_size + 1 and rejects too-short or single-env data."""
+    mod = _load_example_module()
+    torch.manual_seed(0)
+    obs = torch.randn(4, 5, 8)
+    act = torch.randn(4, 5, 3)
+
+    _, _, _, metrics = mod.train_proprio_jepa(
+        obs,
+        act,
+        device=torch.device("cpu"),
+        embed_dim=8,
+        history_size=4,
+        total_steps=3,
+        batch_size=4,
+        log_every=0,
+    )
+    assert metrics["loss"] == metrics["loss"]
+
+    with pytest.raises(ValueError, match="history_size \\+ 1"):
+        mod.train_proprio_jepa(obs[:, :4], act[:, :4], device=torch.device("cpu"), history_size=4, total_steps=1)
+    with pytest.raises(ValueError, match="at least 2 trajectories"):
+        mod.train_proprio_jepa(obs[:1], act[:1], device=torch.device("cpu"), history_size=4, total_steps=1)
+
+
+def test_set_friction_env_ids_only_updates_reset_envs() -> None:
+    """Per-env friction randomization leaves active (non-reset) environments untouched."""
+    mod = _load_example_module()
+    soccer_path = EXAMPLE_PATH.with_name("microduck_ice_soccer.py")
+    spec = importlib.util.spec_from_file_location("microduck_ice_soccer", soccer_path)
+    assert spec is not None and spec.loader is not None
+    soccer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(soccer)
+
+    init = torch.ones(4, 128, 3)
+    env = SimpleNamespace(sim=SimpleNamespace(model=SimpleNamespace(geom_friction=init.clone())))
+    ids = torch.tensor([1, 3])
+    mu = torch.tensor([0.10, 0.20])
+    mod._set_friction(env, mu, env_ids=ids)
+    torch.testing.assert_close(env.sim.model.geom_friction[0], init[0])
+    torch.testing.assert_close(env.sim.model.geom_friction[2], init[2])
+    torch.testing.assert_close(env.sim.model.geom_friction[1, :, 0], torch.full((128,), 0.10))
+    torch.testing.assert_close(env.sim.model.geom_friction[3, :, 0], torch.full((128,), 0.20))
+
+    env_soccer = SimpleNamespace(sim=SimpleNamespace(model=SimpleNamespace(geom_friction=init.clone())))
+    soccer._set_soccer_friction(env_soccer, mu, env_ids=ids)
+    torch.testing.assert_close(env_soccer.sim.model.geom_friction[0], init[0])
+    torch.testing.assert_close(env_soccer.sim.model.geom_friction[2], init[2])
+    torch.testing.assert_close(env_soccer.sim.model.geom_friction[1, 0, 0], torch.tensor(0.10))
+    torch.testing.assert_close(
+        env_soccer.sim.model.geom_friction[1, soccer.BALL_GEOM_INDEX, 0], torch.tensor(0.5)
+    )

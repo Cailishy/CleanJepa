@@ -141,13 +141,16 @@ def _build_soccer_env(
     return env
 
 
-def _set_soccer_friction(env: Any, mu_floor: float | torch.Tensor) -> None:
+def _set_soccer_friction(
+    env: Any, mu_floor: float | torch.Tensor, env_ids: torch.Tensor | None = None
+) -> None:
     """Apply icy floor/foot friction while keeping the soccer ball surface grippy against the shoe."""
-    _set_friction(env, mu_floor)
+    _set_friction(env, mu_floor, env_ids=env_ids)
     f = env.sim.model.geom_friction.clone()
-    f[:, BALL_GEOM_INDEX, 0] = 0.5
-    f[:, BALL_GEOM_INDEX, 1] = 0.002
-    f[:, BALL_GEOM_INDEX, 2] = 0.0001
+    rows = slice(None) if env_ids is None else env_ids
+    f[rows, BALL_GEOM_INDEX, 0] = 0.5
+    f[rows, BALL_GEOM_INDEX, 1] = 0.002
+    f[rows, BALL_GEOM_INDEX, 2] = 0.0001
     env.sim.model.geom_friction[:] = f
 
 
@@ -216,14 +219,17 @@ def cmd_train_soccer(args: argparse.Namespace) -> None:
     prev_delta = torch.zeros(n_envs, len(leg_idx), device=dev)
     kicked_flag = torch.zeros(n_envs, dtype=torch.bool, device=dev)
 
-    def sample_terrains() -> None:
-        u = torch.rand(n_envs, device=dev)
+    def sample_terrains(ids: torch.Tensor | None = None) -> None:
+        n = n_envs if ids is None else ids.numel()
+        if n == 0:
+            return
+        u = torch.rand(n, device=dev)
         mu = torch.where(
             u < 0.80,
-            torch.empty(n_envs, device=dev).uniform_(0.09, 0.18),
-            torch.empty(n_envs, device=dev).uniform_(0.85, 1.15),
+            torch.empty(n, device=dev).uniform_(0.09, 0.18),
+            torch.empty(n, device=dev).uniform_(0.85, 1.15),
         )
-        _set_soccer_friction(env, mu)
+        _set_soccer_friction(env, mu, env_ids=ids)
 
     def reset_subset(ids: torch.Tensor) -> None:
         if ids.numel() == 0:
@@ -332,13 +338,13 @@ def cmd_train_soccer(args: argparse.Namespace) -> None:
                 )
                 falls += int(fell.sum().item())
                 if done.any():
-                    reset_subset(done.nonzero(as_tuple=False).squeeze(-1))
-                    if it % 6 == 0:
-                        sample_terrains()
+                    d_ids = done.nonzero(as_tuple=False).squeeze(-1)
+                    reset_subset(d_ids)
+                    sample_terrains(d_ids)
 
         with torch.no_grad():
             bench.set_commands(tw, body)
-            o_n, zc, ev, sc, se = sidecar.observe(bench.refresh_obs()["actor"])
+            o_n, zc, ev, sc, se = sidecar.observe(bench.refresh_obs()["actor"], update_ema=False)
             _, _, last_val = adapter(JEPAResidualPolicy.build_features(o_n, zc, ev, sc, se, extra=phase == 2))
             adv = torch.zeros_like(b_rew)
             gae = torch.zeros(n_envs, device=dev)

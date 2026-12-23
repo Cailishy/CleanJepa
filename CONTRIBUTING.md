@@ -17,7 +17,7 @@ in `pyproject.toml`.
 
 1. **Don't hand-roll solved libraries (two-layer dependency policy)**: Only write custom code
    where CleanJepa adds genuine JEPA, world-model, or systems value. Keep the modeling math
-   (`models/`, `masking/`, `optim/`, `regularizers/`, `planners/`, `probes.py`, `retrieval.py`)
+   (`models/`, `masking/`, `optim/`, `regularizers/`, `planners/`, `probes/`, `retrieval.py`)
    readable, explicit PyTorch without black-box frameworks (no `Lightning`, `Hydra`, or `Trainer`
    wrappers). For solved non-core utilities (YAML/config I/O, safetensors/Hub, image/video codecs
    and transforms, tokenizers, logging), **use mature standard/ecosystem libraries** (`pyyaml`,
@@ -52,7 +52,7 @@ in `pyproject.toml`.
 ## Adding a method
 
 1. **Building blocks** go in `cleanjepa/` (models in `models/`, maskers in `masking/`, optimizers
-   in `optim/`, losses in `regularizers/`, planners in `planners/`, evaluation in `probes.py` /
+   in `optim/`, losses in `regularizers/`, planners in `planners/`, evaluation in `probes/` /
    `retrieval.py`). Document tensor shapes and cite the paper in the module docstring.
 2. **Training** goes in a flat recipe in `recipes/` (or a YAML preset in `configs/` for an existing
    unified recipe like `pretrain_image.py`, `pretrain_video.py`, or `pretrain_multimodal.py`) with

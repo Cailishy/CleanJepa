@@ -151,7 +151,7 @@ touches them. The required `test` check gates on these jobs. CI has no CUDA GPU.
       `safetensors`, `huggingface_hub`, `pyyaml`, `numpy`) so `from_pretrained`, safetensors
       bundles, and YAML configs work out of the box on Linux, macOS, and Windows.
     - **Readable modeling code, no black-box frameworks**: `models/`, `masking/`, `optim/`,
-      `regularizers/`, `planners/`, `probes.py`, and `retrieval.py` stay readable, explicit
+      `regularizers/`, `planners/`, `probes/`, and `retrieval.py` stay readable, explicit
       PyTorch — never introduce black-box training or config frameworks (no `Lightning`,
       `MMEngine`, `Hydra`, or opaque `Trainer` wrappers).
     - **Optional ecosystem extras**: mature ecosystem libraries (`torchvision`, `pillow`, `triton`,
