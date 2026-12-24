@@ -41,6 +41,7 @@ from cleanjepa.systems.prefix_attn_kernel import (
     _branch_prefix_attention_pytorch,
     _fused_branch_prefix_attention_unchecked,
 )
+from cleanjepa.systems.scaling import _is_checkpointed_class_forward
 
 T = TypeVar("T")
 
@@ -297,30 +298,22 @@ def shared_prefix_sdpa(
     )
 
 
-def _is_native_transformer_block(block: nn.Module) -> bool:
-    """True iff `block` is an exact `TransformerBlock` without active dropout or forward hooks."""
+def _is_native_block(
+    block: nn.Module,
+    expected_type: type[nn.Module],
+    *,
+    allow_checkpointed: bool = False,
+) -> bool:
+    """Allow native checkpoint wrappers only on paths that still invoke the whole block."""
     return (
-        type(block) is TransformerBlock
-        and not (block.training and block.drop)
+        type(block) is expected_type
+        and (
+            "forward" not in block.__dict__
+            or (allow_checkpointed and _is_checkpointed_class_forward(block))
+        )
         and not (block._forward_hooks or block._forward_pre_hooks)
+        and not (block._backward_hooks or block._backward_pre_hooks)
     )
-
-
-def _run_final_block_suffix(
-    block: TransformerBlock, x: torch.Tensor, prefix_len: int
-) -> torch.Tensor:
-    """Run a native final `TransformerBlock` on `(B_eff, C + S, D)` and return `(B_eff, S, D)`."""
-    B_eff, seq_len, D = x.shape
-    heads = block.heads
-    if D % heads != 0:
-        raise ValueError(f"Embedding dim {D} must be divisible by heads {heads}.")
-    qkv = block.qkv(block.norm1(x)).reshape(B_eff, seq_len, 3, heads, D // heads)
-    q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
-    attn = F.scaled_dot_product_attention(q[:, :, prefix_len:], k, v)
-    out = x[:, prefix_len:] + block.proj(
-        attn.transpose(1, 2).reshape(B_eff, seq_len - prefix_len, D)
-    )
-    return out + block.mlp(block.norm2(out))
 
 
 def execute_branch_transformer(
@@ -355,8 +348,9 @@ def execute_branch_transformer(
       `(B, C + K * M, D)` and slices branch outputs `(B, K, M, D)`.
 
     Args:
-        blocks: Sequence of Transformer blocks. Native `TransformerBlock` stacks without active
-            dropout or forward hooks use optimized paths; all other stacks execute eagerly.
+        blocks: Native `TransformerBlock` stacks without active dropout, custom forwards, or
+            hooks use optimized paths. Activation checkpointing supports folded and joint
+            execution. Shared-prefix execution falls back to independent calls when checkpointed.
         prefix: `(B, C, D)` shared context / prefix tokens.
         branches: `(B, K, M, D)` target / branch tokens.
         visibility: `"isolated"`, `"causal"`, or `"full"` (ignored when `plan` is provided).
@@ -427,7 +421,11 @@ def execute_branch_transformer(
     num_blocks = len(blocks)
     if num_blocks == 0 or B == 0 or K == 0 or M == 0:
         out = branches
-    elif not all(_is_native_transformer_block(b) for b in blocks):
+    elif not all(
+        _is_native_block(b, TransformerBlock, allow_checkpointed=ctx_reads_tgt)
+        and not (b.training and b.drop)
+        for b in blocks
+    ):
         if vis == "full":
             flat_b = branches.reshape(B, K * M, D)
             x = torch.cat([prefix, flat_b], dim=1) if C > 0 else flat_b
@@ -551,14 +549,12 @@ def execute_branch_transformer(
             flat_b = branches.reshape(B, K * M, D)
             x = torch.cat([prefix, flat_b], dim=1) if C > 0 else flat_b
 
-        sliced = False
         for layer_idx, block in enumerate(blocks):
             if skip_final and C > 0 and layer_idx == num_blocks - 1:
-                x = _run_final_block_suffix(block, x, C)
-                sliced = True
+                x = block(x, output_start=C)
             else:
                 x = block(x)
-        if not sliced and C > 0:
+        if not skip_final and C > 0:
             x = x[:, C:]
         out = x.reshape(B, K, M, D)
 

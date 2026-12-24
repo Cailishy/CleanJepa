@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 from cleanjepa.models.predictor import ARPredictor
+from cleanjepa.systems import scaling
 
 
 @pytest.mark.parametrize("K", [1, 4])
@@ -73,3 +74,21 @@ def test_ar_predictor_predict_branches_train_dropout_matches_independent_calls(K
     torch.testing.assert_close(pred_opt.state_dict(), pred_ref.state_dict(), atol=1e-6, rtol=1e-6)
     assert len(opt_opt.state_dict()["state"]) == len(list(pred_opt.parameters()))
     torch.testing.assert_close(opt_opt.state_dict(), opt_ref.state_dict(), atol=1e-6, rtol=1e-6)
+
+
+def test_ar_predictor_predict_branches_checkpoint_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(17)
+    pred = ARPredictor(5, 16, depth=2, heads=2, dim_head=8, mlp_dim=32, dropout=0.0).train()
+    for blk in pred.layers:
+        nn.init.normal_(blk.ada[-1].weight, std=0.2)
+    inp = tuple(torch.randn(*s, requires_grad=True) for s in ((2, 3, 16), (2, 3, 2, 16)) * 2)
+    calls, orig, tracked = [], scaling.checkpoint, [*pred.parameters(), *inp]
+    monkeypatch.setattr(scaling, "checkpoint", lambda *a, **k: (calls.append(1), orig(*a, **k))[1])
+    ref = pred.predict_branches(*inp)
+    gr = torch.autograd.grad(ref.square().mean(), tracked)
+    scaling.apply_activation_checkpointing(pred)
+    opt = pred.predict_branches(*inp)
+    assert len(calls) == 6
+    torch.testing.assert_close(opt, ref, atol=1e-5, rtol=1e-4)
+    go = torch.autograd.grad(opt.square().mean(), tracked)
+    torch.testing.assert_close(go, gr, atol=1e-5, rtol=1e-4)

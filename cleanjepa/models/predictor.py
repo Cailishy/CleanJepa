@@ -9,6 +9,7 @@ from torch import nn
 from cleanjepa.primitives import (
     VALID_ATTENTION_BACKENDS,
     _dispatch_branch_prefix_attention,
+    _is_native_block,
     _resolve_shared_prefix_backend,
     _shared_prefix_sdpa_unchecked,
 )
@@ -198,7 +199,7 @@ class ARPredictor(nn.Module):
         MLP for `prefix` ONCE per layer (skipping dead final-layer prefix self-attention, `to_out`,
         and `mlp`), matching `K` independent passes of
         `forward(cat([prefix, branches[:, k]], dim=1), cat([prefix_cond, branch_cond[:, k]], dim=1))[:, T_p:]`.
-        When any layer has active training dropout (`block.training and block.dropout > 0`) and
+        When any layer is non-native, overridden, hooked, or has active training dropout and
         `K > 0`, falls back to `K` independent `forward` calls for exact parity under matched RNG.
 
         Args:
@@ -244,7 +245,10 @@ class ARPredictor(nn.Module):
                 f"T_p + T_b ({T_p + T_b}) exceeds ARPredictor num_frames ({self.frame_pos.size(1)})."
             )
 
-        if K > 0 and any(block.training and block.dropout > 0 for block in self.layers):
+        if K > 0 and not all(
+            _is_native_block(blk, AdaLNBlock) and not (blk.training and blk.dropout > 0)
+            for blk in self.layers
+        ):
             outs = [
                 self(
                     torch.cat([prefix, branches[:, k]], dim=1),

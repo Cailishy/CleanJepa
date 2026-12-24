@@ -197,8 +197,13 @@ class TransformerBlock(nn.Module):
                 q = apply_rope(q, cos, sin)
                 k = apply_rope(k, cos, sin)
         drop = self.drop if self.training else 0.0
+        if output_start and attn_mask is None and not drop:
+            # Keep every key and value, but compute only the queries whose outputs survive.
+            q = q[:, :, output_start:]
+            x = x[:, output_start:]
+            output_start = 0
         attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=drop)
-        x = x + self.proj(attn.transpose(1, 2).reshape(B, N, D))
+        x = x + self.proj(attn.transpose(1, 2).reshape(B, x.size(1), D))
         if output_start:
             x = x[:, output_start:]
         x = x + self.mlp(self.norm2(x))

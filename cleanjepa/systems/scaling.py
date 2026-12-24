@@ -104,6 +104,17 @@ def _wrap_block(block: nn.Module, *, use_reentrant: bool) -> None:
     setattr(block, _CKPT_FLAG_ATTR, True)
 
 
+def _is_checkpointed_class_forward(block: nn.Module) -> bool:
+    """True iff `block.forward` is our checkpoint wrapper around `type(block).forward`."""
+    forward = block.__dict__.get("forward")
+    return (
+        isinstance(forward, types.MethodType)
+        and forward.__func__ is _checkpointed_forward
+        and forward.__self__ is block
+        and block.__dict__[_ORIG_FWD_ATTR] is None
+    )
+
+
 def apply_activation_checkpointing(
     module: nn.Module,
     *,

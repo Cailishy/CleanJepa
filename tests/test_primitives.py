@@ -31,6 +31,7 @@ from cleanjepa.primitives import (
     resolve_target,
     shared_prefix_sdpa,
 )
+from cleanjepa.systems import scaling
 from cleanjepa.systems.prefix_attn_kernel import (
     HAS_TRITON,
     fused_branch_prefix_attention,
@@ -592,6 +593,71 @@ def test_execute_branch_transformer_hooks_and_nomask_blocks() -> None:
     for vis in ("full", "isolated"):
         out_lin = execute_branch_transformer([lin], p, b, visibility=vis, context_reads_target=True)
         torch.testing.assert_close(out_lin, lin(b))
+
+
+def test_execute_branch_transformer_checkpoint_and_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(10)
+    holder = nn.Module()
+    holder.blocks = nn.ModuleList(TransformerBlock(16, 4, 2.0) for _ in range(2))
+    p, b = torch.randn(2, 4, 16, requires_grad=True), torch.randn(2, 3, 3, 16, requires_grad=True)
+    calls, seen, orig, tracked = [], [], scaling.checkpoint, [*holder.parameters(), p, b]
+    monkeypatch.setattr(scaling, "checkpoint", lambda *a, **k: (calls.append(1), orig(*a, **k))[1])
+    scaling.apply_activation_checkpointing(holder)
+    for vis, crt, expected in [("isolated", False, 6), ("full", True, 2)]:
+        kw = dict(visibility=vis, context_reads_target=crt)
+        ref = _reference_k_loop_transformer(holder.blocks, p, b, **kw)
+        calls.clear()
+        opt = execute_branch_transformer(holder.blocks, p, b, backend="packed", **kw)
+        assert len(calls) == expected
+        torch.testing.assert_close(opt, ref)
+        go = torch.autograd.grad(opt.square().mean(), tracked)
+        torch.testing.assert_close(go, torch.autograd.grad(ref.square().mean(), tracked))
+    scaling.remove_activation_checkpointing(holder)
+    for reg in ("register_full_backward_pre_hook", "register_full_backward_hook"):
+        with getattr(holder.blocks[0], reg)(lambda *_a: seen.append(1)):
+            execute_branch_transformer(holder.blocks, p, b, backend="packed").sum().backward()
+    assert len(seen) == 6
+
+
+def test_execute_branch_transformer_checkpoint_folded(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(11)
+    B, C, K, M, D = 2, 5, 3, 4, 16
+    holder = nn.Module()
+    holder.blocks = nn.ModuleList(TransformerBlock(D, 4, 2.0) for _ in range(2))
+    p, b = torch.randn(B, C, D, requires_grad=True), torch.randn(B, K, M, D, requires_grad=True)
+    tracked = [*holder.parameters(), p, b]
+    kw = dict(visibility="isolated", context_reads_target=True)
+
+    ref_out = execute_branch_transformer(holder.blocks, p, b, **kw)
+    ref_grads = torch.autograd.grad(ref_out.square().mean(), tracked)
+
+    calls: list[tuple[tuple[int, ...], int]] = []
+    orig_ckpt = scaling.checkpoint
+
+    def _spy_ckpt(fn, *args, **kwargs):
+        calls.append((tuple(args[0].shape), kwargs.get("output_start", 0)))
+        return orig_ckpt(fn, *args, **kwargs)
+
+    monkeypatch.setattr(scaling, "checkpoint", _spy_ckpt)
+    scaling.apply_activation_checkpointing(holder)
+    ckpt_out = execute_branch_transformer(holder.blocks, p, b, **kw)
+    ckpt_grads = torch.autograd.grad(ckpt_out.square().mean(), tracked)
+    assert calls == [((B * K, C + M, D), 0), ((B * K, C + M, D), C)]
+    torch.testing.assert_close(ckpt_out, ref_out)
+    torch.testing.assert_close(ckpt_grads, ref_grads)
+
+    scaling.remove_activation_checkpointing(holder)
+    orig_fwd = holder.blocks[1].forward
+
+    def _override(x: torch.Tensor) -> torch.Tensor:
+        return orig_fwd(x) + 0.5
+
+    holder.blocks[1].forward = _override  # type: ignore[method-assign]
+    scaling.apply_activation_checkpointing(holder)
+    calls.clear()
+    over_out = execute_branch_transformer(holder.blocks, p, b, **kw)
+    assert calls == [((B, C + M, D), 0)] * (2 * K)
+    torch.testing.assert_close(over_out, ref_out + 0.5)
 
 
 def test_gather_tokens_resolve_target_and_encode_once_and_gather() -> None:
