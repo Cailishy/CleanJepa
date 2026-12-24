@@ -381,33 +381,19 @@ def visibility_attention_mask(
         return torch.ones((total, total), dtype=torch.bool, device=device)
 
     mask = torch.zeros((total, total), dtype=torch.bool, device=device)
-    if visibility == "causal":
-        if context_len > 0:
-            mask[:context_len, :context_len] = torch.tril(
-                torch.ones((context_len, context_len), dtype=torch.bool, device=device)
-            )
+    mask[:, :context_len] = True
+    if len(lens) > 1 and len(set(lens)) == 1 and lens[0] > 0:
+        # Group the target axes as (K, M, K, M). One fill covers all K diagonal blocks.
+        k, m = len(lens), lens[0]
+        targets = mask[context_len:, context_len:].view(k, m, k, m)
+        targets.diagonal(dim1=0, dim2=2).fill_(True)
+    else:
         offset = context_len
-        for branch_len in lens:
-            end = offset + branch_len
-            if context_len > 0:
-                mask[offset:end, :context_len] = True
-            if branch_len > 0:
-                mask[offset:end, offset:end] = torch.tril(
-                    torch.ones((branch_len, branch_len), dtype=torch.bool, device=device)
-                )
+        for block_len in lens:
+            end = offset + block_len
+            mask[offset:end, offset:end] = True
             offset = end
-        return mask
-
-    if context_len > 0:
-        mask[:context_len, :context_len] = True
-    offset = context_len
-    for block_len in lens:
-        end = offset + block_len
-        if context_len > 0:
-            mask[offset:end, :context_len] = True
-        mask[offset:end, offset:end] = True
-        offset = end
-    return mask
+    return mask.tril_() if visibility == "causal" else mask
 
 
 @dataclass(frozen=True)

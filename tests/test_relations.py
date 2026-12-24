@@ -306,6 +306,21 @@ def test_visibility_attention_mask_known_answer_matrices() -> None:
         visibility_attention_mask(0, 0, visibility="causal")
 
 
+@pytest.mark.parametrize("c,k,m", [(3, 4, 2), (0, 4, 3), (2, 128, 2), (0, 128, 2)])
+def test_visibility_attention_mask_equal_length_branches(c: int, k: int, m: int) -> None:
+    q = torch.arange(c + k * m)[:, None]
+    same = ((q - c) // m) == ((q.T - c) // m)
+    ref_iso = (q.T < c) | same
+    ref_cau = ref_iso & (q >= q.T)
+    iso = visibility_attention_mask(c, [m] * k, visibility="isolated")
+    cau = visibility_attention_mask(c, [m] * k, visibility="causal")
+    assert iso.dtype is torch.bool and cau.dtype is torch.bool
+    assert torch.equal(iso, ref_iso) and torch.equal(cau, ref_cau)
+    assert int(iso.sum()) == c * c + k * m * (c + m)
+    assert not iso[c, c + m] and not cau[c + (k - 1) * m, c]
+    assert iso[c, c + 1] and not cau[c, c + 1] and not torch.equal(cau, q >= q.T)
+
+
 def test_masked_prediction_isolation_and_loop_vs_batch_equivalence() -> None:
     torch.manual_seed(0)
     B, M, K, Mb, D = 3, 4, 3, 2, 16

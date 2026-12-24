@@ -98,21 +98,17 @@ def _packed_prefix_branch_mask(
     device: torch.device,
 ) -> torch.Tensor:
     """Build `(C + KM, C + KM)` boolean attention mask via `visibility_attention_mask`."""
-    if causal_prefix == causal_branches:
-        vis = "causal" if causal_prefix else "isolated"
-        return visibility_attention_mask(
-            prefix_len, [branch_len] * num_branches, visibility=vis, device=device
-        )
     mask = visibility_attention_mask(
-        prefix_len, [branch_len] * num_branches, visibility="isolated", device=device
+        prefix_len,
+        [branch_len] * num_branches,
+        visibility="causal" if causal_branches else "isolated",
+        device=device,
     )
-    if causal_prefix and prefix_len > 0:
-        mask[:prefix_len, :prefix_len].tril_()
-    if causal_branches and branch_len > 0:
-        tri = torch.tril(torch.ones((branch_len, branch_len), dtype=torch.bool, device=device))
-        for k in range(num_branches):
-            start = prefix_len + k * branch_len
-            mask[start : start + branch_len, start : start + branch_len] = tri
+    if causal_prefix != causal_branches and prefix_len > 0:
+        if causal_prefix:
+            mask[:prefix_len, :prefix_len].tril_()
+        else:
+            mask[:prefix_len, :prefix_len] = True
     return mask
 
 
@@ -141,7 +137,12 @@ def _dispatch_branch_prefix_attention(
         k_all = torch.cat([k_p, k_b.transpose(1, 2).reshape(B, H, KM, Dh)], dim=2)
         v_all = torch.cat([v_p, v_b.transpose(1, 2).reshape(B, H, KM, Dh)], dim=2)
         mask = _packed_prefix_branch_mask(
-            C, K, M, causal_prefix=False, causal_branches=causal_branches, device=q_b.device
+            C,
+            K,
+            M,
+            causal_prefix=causal_branches,
+            causal_branches=causal_branches,
+            device=q_b.device,
         )[C:]
         out = F.scaled_dot_product_attention(q_flat, k_all, v_all, attn_mask=mask)
         return out.reshape(B, H, K, M, Dh).transpose(1, 2)

@@ -78,7 +78,9 @@ def _naive_branch_prefix_sdpa(
     return out_p, torch.stack(outs, dim=1)
 
 
-@pytest.mark.parametrize("causal_prefix,causal_branches", [(False, False), (True, True), (True, False)])
+@pytest.mark.parametrize(
+    "causal_prefix,causal_branches", [(False, False), (True, True), (True, False), (False, True)]
+)
 @pytest.mark.parametrize("prefix_len", [7, 0])
 @pytest.mark.parametrize("backend", ["sdpa", "packed", "auto"])
 def test_shared_prefix_sdpa_forward_and_all_six_gradients(
