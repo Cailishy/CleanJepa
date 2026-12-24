@@ -569,7 +569,8 @@ def _build_branch_benchmark(
         x = torch.cat([p[:, None].expand(-1, num_targets, -1, -1), b], dim=2) if prefix_len else b
         x = x.reshape(batch_size * num_targets, prefix_len + target_len, dim)
         for idx, blk in enumerate(blocks):
-            x = blk(x, attn_mask=mask, output_start=prefix_len if idx == last_idx else 0)
+            # Final target queries see all folded keys; omitting mask skips prefix queries/proj.
+            x = blk(x, output_start=prefix_len) if idx == last_idx else blk(x, attn_mask=mask)
         return x.reshape(b_shape)
 
     backends = ["sdpa", "packed"]

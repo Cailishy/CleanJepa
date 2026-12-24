@@ -16,11 +16,11 @@ from cleanjepa.systems.prefix_attn_kernel import supports_branch_prefix_triton
 CPU_IMPLS = {"loop", "folded", "shared_prefix_sdpa", "shared_prefix_packed"}
 
 
-@pytest.mark.parametrize("prefix_len", [6, 0])
-def test_branch_benchmark_matches_loop_outputs_and_gradients(prefix_len: int) -> None:
+@pytest.mark.parametrize(("prefix_len", "depth"), [(6, 2), (0, 2), (6, 1), (0, 1)])
+def test_branch_benchmark_matches_loop_outputs_and_gradients(prefix_len: int, depth: int) -> None:
     bench = _load_recipe("bench_speed")
     blocks, prefix, branches, target, impls = bench._build_branch_benchmark(
-        2, prefix_len, 4, 3, 32, 2, 2, torch.device("cpu")
+        2, prefix_len, 4, 3, 32, depth, 2, torch.device("cpu")
     )
     assert set(impls) == CPU_IMPLS
     tracked = (prefix, branches, *blocks.parameters())
@@ -41,6 +41,18 @@ def test_branch_benchmark_matches_loop_outputs_and_gradients(prefix_len: int) ->
                 assert (g is None) == (g_ref is None)
                 if g_ref is not None:
                     torch.testing.assert_close(g, g_ref, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("depth", [3, 1])
+def test_branch_benchmark_folded_final_proj_sees_only_target_tokens(depth: int) -> None:
+    blocks, prefix, branches, _, impls = _load_recipe("bench_speed")._build_branch_benchmark(
+        2, 6, 4, 3, 32, depth, 2, torch.device("cpu")
+    )
+    proj_shapes: list[tuple[int, ...]] = []
+    for blk in blocks:
+        blk.proj.register_forward_pre_hook(lambda _, inp: proj_shapes.append(tuple(inp[0].shape)))
+    impls["folded"](prefix, branches)
+    assert proj_shapes == [(6, 10, 32)] * (depth - 1) + [(6, 4, 32)]
 
 
 def test_branch_benchmark_cpu_cli_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
