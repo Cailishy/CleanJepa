@@ -292,6 +292,49 @@ def plan_execution(
     return plans
 
 
+def _plan_branch_shape(
+    plan: ExecutionPlan, batch_size: int, prefix_len: int, branch_len: int
+) -> tuple[int, int]:
+    """Validate `plan` against `(batch_size, prefix_len, branch_len)`.
+
+    Returns:
+        Tuple `(num_sequences, num_branches)` where 3D `(B, K, M)` target indices yield
+        `(len(plan.relations), K)`, and 2D/None target indices yield `(1, len(plan.relations))`
+        when all relations share one `source` name and `source_indices` object, else
+        `(len(plan.relations), 1)`.
+    """
+    if not isinstance(plan, ExecutionPlan):
+        raise TypeError(f"Expected ExecutionPlan, got {type(plan).__name__}.")
+    if not plan.relations:
+        raise ValueError("ExecutionPlan.relations must be non-empty.")
+
+    first = plan.relations[0]
+    src_idx = first.source_indices
+    tgt_idx = first.target_indices
+    if src_idx is not None and src_idx.shape != (batch_size, prefix_len):
+        raise ValueError(
+            f"source_indices shape {tuple(src_idx.shape)} does not match "
+            f"({batch_size}, {prefix_len})."
+        )
+    if tgt_idx is not None and tgt_idx.ndim == 3:
+        if (tgt_idx.shape[0], tgt_idx.shape[2]) != (batch_size, branch_len):
+            raise ValueError(
+                f"target_indices shape {tuple(tgt_idx.shape)} does not match "
+                f"({batch_size}, K, {branch_len})."
+            )
+        return len(plan.relations), tgt_idx.shape[1]
+    if tgt_idx is not None and tgt_idx.shape != (batch_size, branch_len):
+        raise ValueError(
+            f"target_indices shape {tuple(tgt_idx.shape)} does not match "
+            f"({batch_size}, {branch_len})."
+        )
+
+    same_source = all(
+        rel.source == first.source and rel.source_indices is src_idx for rel in plan.relations
+    )
+    return (1, len(plan.relations)) if same_source else (len(plan.relations), 1)
+
+
 def visibility_attention_mask(
     context_len: int,
     target_lens: int | Sequence[int],

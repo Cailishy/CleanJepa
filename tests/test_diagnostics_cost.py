@@ -10,11 +10,13 @@ from cleanjepa import (
     PredictionRelation,
     StepProfiler,
     estimate_transformer_cost,
+    execute_branch_transformer,
     gradient_norms,
     latent_diagnostics,
     prediction_residuals,
 )
 from cleanjepa.cost import estimate_branch_attention_cost, estimate_plan_cost
+from cleanjepa.models.vit import TransformerBlock
 from cleanjepa.relations import plan_execution
 
 
@@ -324,3 +326,91 @@ def test_estimate_plan_cost_3d_targets_separate_sources_and_validation() -> None
     empty_plan = type(p2d)((), "single", "isolated", False, False, False, False, False, True, None)
     with pytest.raises(ValueError, match="relations"):
         estimate_plan_cost(empty_plan, **shape)
+
+
+@pytest.mark.parametrize(
+    ("visibility", "context_reads_target"),
+    [
+        ("isolated", False),
+        ("causal", False),
+        ("isolated", True),
+        ("full", True),
+    ],
+)
+def test_execute_branch_transformer_plan_validation_and_3d_targets(
+    visibility: str,
+    context_reads_target: bool,
+) -> None:
+    torch.manual_seed(0)
+    B, C, K, M, D = 2, 3, 3, 2, 8
+    blocks = [TransformerBlock(D, heads=2, mlp_ratio=2.0)]
+    prefix = torch.randn(B, C, D)
+    branches = torch.randn(B, K, M, D)
+    source_indices = torch.arange(B * C).reshape(B, C)
+    target_indices_2d = torch.arange(B * M).reshape(B, M)
+    target_indices_3d = torch.arange(B * K * M).reshape(B, K, M)
+
+    expected = execute_branch_transformer(
+        blocks,
+        prefix,
+        branches,
+        visibility=visibility,
+        context_reads_target=context_reads_target,
+    )
+
+    (plan_3d,) = plan_execution(
+        [
+            PredictionRelation(
+                "rel_3d",
+                "ctx",
+                "tgt",
+                source_indices=source_indices,
+                target_indices=target_indices_3d,
+                visibility=visibility,
+                context_reads_target=context_reads_target,
+            )
+        ]
+    )
+    (plan_2d,) = plan_execution(
+        [
+            PredictionRelation(
+                f"rel_2d_{k}",
+                "ctx",
+                "tgt",
+                source_indices=source_indices,
+                target_indices=target_indices_2d,
+                visibility=visibility,
+                context_reads_target=context_reads_target,
+            )
+            for k in range(K)
+        ]
+    )
+    for plan in (plan_3d, plan_2d):
+        actual = execute_branch_transformer(blocks, prefix, branches, plan=plan)
+        torch.testing.assert_close(actual, expected)
+        with pytest.raises(ValueError, match="K="):
+            execute_branch_transformer(blocks, prefix, branches[:, :2], plan=plan)
+
+    (plan_distinct_sources,) = plan_execution(
+        [
+            PredictionRelation(
+                f"distinct_{k}",
+                "ctx",
+                "tgt",
+                source_indices=source_indices.clone(),
+                target_indices=target_indices_2d,
+                visibility=visibility,
+                context_reads_target=context_reads_target,
+            )
+            for k in range(K)
+        ]
+    )
+    with pytest.raises(ValueError, match="separately"):
+        execute_branch_transformer(blocks, prefix, branches, plan=plan_distinct_sources)
+
+    with pytest.raises(ValueError, match="source_indices"):
+        execute_branch_transformer(blocks, prefix[:1], branches[:1], plan=plan_3d)
+    with pytest.raises(ValueError, match="source_indices"):
+        execute_branch_transformer(blocks, prefix[:, :2], branches, plan=plan_3d)
+    with pytest.raises(ValueError, match="target_indices"):
+        execute_branch_transformer(blocks, prefix, branches[:, :, :1], plan=plan_3d)

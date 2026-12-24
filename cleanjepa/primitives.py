@@ -33,6 +33,7 @@ from cleanjepa.relations import (
     ExecutionPlan,
     PredictionGraph,
     PredictionRelation,
+    _plan_branch_shape,
     visibility_attention_mask,
 )
 from cleanjepa.systems.prefix_attn_kernel import (
@@ -365,8 +366,8 @@ def execute_branch_transformer(
             returned (ignored when `plan` is provided).
         backend: Attention backend for shared-prefix path: `"auto"`, `"packed"`, `"sdpa"`, or
             `"triton"`.
-        plan: Optional `ExecutionPlan` whose fields (`visibility`, `context_reads_target`,
-            `can_skip_final_prefix_mlp`, `causal_prefix`, `causal_branches`) drive execution.
+        plan: Optional `ExecutionPlan` driving execution; relations must share one source and
+            `source_indices` object and match `(B, C, K, M)` when position tensors are given.
         norm: Optional output normalization applied to `(B, K, M, D)` branch outputs.
         out_proj: Optional output projection applied after `norm`.
 
@@ -395,6 +396,16 @@ def execute_branch_transformer(
         )
 
     if plan is not None:
+        num_seqs, branch_count = _plan_branch_shape(plan, B, C, M)
+        if num_seqs != 1:
+            raise ValueError(
+                "execute_branch_transformer requires one shared source/source_indices per call; "
+                "call it separately for each distinct source or 3D relation."
+            )
+        if branch_count != K:
+            raise ValueError(
+                f"branches K={K} does not match ExecutionPlan branch count {branch_count}."
+            )
         vis = plan.visibility
         ctx_reads_tgt = bool(plan.context_reads_target)
         skip_final = bool(plan.can_skip_final_prefix_mlp)
