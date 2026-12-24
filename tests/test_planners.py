@@ -886,3 +886,35 @@ def test_shared_history_planners_and_validation():
     model.rollout = model.rollout
     with pytest.raises(ValueError, match="shared_history"):
         CEMSolver(model, shared_history=True)
+
+
+def test_eval_plan_shared_history():
+    eval_plan = _load_recipe("eval_plan")
+    model = _active_cls_wm(history_size=3)
+    cpu_device = torch.device("cpu")
+
+    for planner_name, expected_cls in (("cem", CEMSolver), ("mppi", MPPISolver)):
+        for use_shared in (False, True):
+            extra = ["--shared-history"] if use_shared else []
+            args = eval_plan.parse_args(["--env", "toy", "--planner", planner_name, *extra])
+            planner = eval_plan.make_planner(args, model, {}, cpu_device)
+            assert isinstance(planner, expected_cls)
+            assert planner.shared_history is use_shared
+
+    custom_args = eval_plan.parse_args([
+        "--env", "toy", "--planner", "cem", "--num-samples", "8",
+        "--topk", "2", "--var-scale", "0.5", "--shared-history",
+    ])
+    custom_cem = eval_plan.make_planner(custom_args, model, {}, cpu_device)
+    assert isinstance(custom_cem, CEMSolver) and custom_cem.shared_history is True
+    assert (custom_cem.topk, custom_cem.var_scale) == (2, 0.5)
+
+    for bad_planner in ("grad", "direct", "lewam", "playwm", "hjepa"):
+        with pytest.raises(SystemExit):
+            eval_plan.parse_args(["--env", "toy", "--planner", bad_planner, "--shared-history"])
+    for planner_name in ("cem", "mppi"):
+        with pytest.raises(SystemExit):
+            eval_plan.parse_args([
+                "--env", "toy", "--planner", planner_name,
+                "--compile-rollout", "--shared-history",
+            ])

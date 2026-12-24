@@ -233,6 +233,36 @@ def test_bench_speed_plan_compiled_rollout_flag(monkeypatch, tmp_path):
     assert result["mode"] == "plan" and result["planner"] == "cem"
 
 
+def test_bench_speed_plan_shared_history(tmp_path):
+    bench = _load_recipe("bench_speed")
+    base_args = [
+        "--mode", "plan", "--device", "cpu", "--img-size", "16", "--patch-size", "8",
+        "--embed-dim", "16", "--enc-depth", "1", "--enc-heads", "2", "--pred-depth", "1",
+        "--pred-heads", "2", "--pred-dim-head", "8", "--pred-mlp-dim", "32",
+        "--projector-hidden-dim", "32", "--batch-size", "2", "--history-size", "3",
+        "--action-dim", "2", "--horizon", "2", "--num-samples", "4", "--plan-iters", "1",
+        "--warmup", "0", "--steps", "1",
+    ]
+    for planner_name in ("cem", "mppi"):
+        for use_shared in (False, True):
+            out_path = tmp_path / f"bench_{planner_name}_{use_shared}.json"
+            extra = ["--shared-history"] if use_shared else []
+            bench.main([*base_args, "--planner", planner_name, *extra, "--out", str(out_path)])
+            result = json.loads(out_path.read_text())
+            assert result["mode"] == "plan" and result["planner"] == planner_name
+            assert result["config"]["shared_history"] is use_shared
+
+    invalid_argvs = [
+        ["--mode", "train", "--shared-history"],
+        ["--mode", "hjepa", "--shared-history"],
+        ["--mode", "plan", "--planner", "grad", "--shared-history"],
+        ["--mode", "plan", "--planner", "cem", "--compile-rollout", "--shared-history"],
+    ]
+    for bad_argv in invalid_argvs:
+        with pytest.raises(SystemExit):
+            bench.main(bad_argv)
+
+
 @pytest.mark.parametrize("amp", ["fp16", "fp8"])
 def test_bench_speed_plan_mode_rejects_training_only_amp(monkeypatch, amp):
     argv = ["bench_speed.py", "--mode", "plan", "--amp", amp]

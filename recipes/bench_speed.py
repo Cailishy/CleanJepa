@@ -152,6 +152,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-batch", type=int, default=None, help="plan mode: candidate rollouts at once.")
     p.add_argument("--compile-rollout", action="store_true",
                    help="plan mode: compile the CEM/MPPI rollout (CUDA; eager on CPU).")  # fmt: skip
+    p.add_argument("--shared-history", action="store_true",
+                   help="plan mode: share history prefix for CEM/MPPI via predict_branches.")  # fmt: skip
     p.add_argument(
         "--method",
         choices=["ijepa", "lejepa", "rdmreg", "visreg", "svreg"],
@@ -223,7 +225,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Device: auto (CUDA, then MPS, then CPU), cpu, mps, or cuda.",
     )
     p.add_argument("--out", type=str, default=None)
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.shared_history:
+        if args.mode != "plan":
+            raise SystemExit(f"--shared-history requires --mode plan, got {args.mode!r}.")
+        if args.planner not in ("cem", "mppi"):
+            raise SystemExit(f"--shared-history requires --planner cem/mppi, got {args.planner!r}.")
+        if args.compile_rollout:
+            raise SystemExit("--shared-history cannot be combined with --compile-rollout.")
+    return args
 
 
 def _maybe_apply_fp8(module: torch.nn.Module, args: argparse.Namespace) -> torch.nn.Module:
@@ -765,13 +775,14 @@ def main(argv: list[str] | None = None) -> None:
         model.eval()
         planner = build_planner(
             args.planner, model, args.horizon, args.num_samples, args.plan_iters, args.max_batch,
-            amp=args.amp, compile_rollout=args.compile_rollout,
+            amp=args.amp, compile_rollout=args.compile_rollout, shared_history=args.shared_history,
         )
         init_pixels = torch.randn(args.batch_size, args.history_size, 3, args.img_size, args.img_size, device=device)
         goal_pixels = torch.randn(args.batch_size, 1, 3, args.img_size, args.img_size, device=device)
+        past_actions = torch.randn(args.batch_size, args.history_size - 1, args.action_dim, device=device)
 
         def plan_step() -> None:
-            planner.plan(init_pixels, goal_pixels, args.action_dim)
+            planner.plan(init_pixels, goal_pixels, args.action_dim, past_actions=past_actions)
 
         times = measure(plan_step)
         times_t = torch.tensor(times)

@@ -172,6 +172,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--compile-rollout", action="store_true",
         help="Compile batched rollouts on CUDA for cem, mppi, playwm, and hjepa (eager on CPU).",
     )  # fmt: skip
+    p.add_argument("--shared-history", action="store_true",
+                   help="Reuse shared history via predict_branches for cem and mppi.")  # fmt: skip
     p.add_argument("--num-proposals", type=int, default=32, help="lewam: policy samples per replanning step.")
     p.add_argument("--grad-tr", type=float, default=0.0, help="lewam: trust-region weight to the policy sample.")
     p.add_argument("--playwm-sigma", type=float, default=0.5, help="playwm: noise scale on proposer actions.")
@@ -242,6 +244,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error(f"--max-batch must be >= 1, got {args.max_batch}")
     if args.compile_rollout and args.planner not in ("cem", "mppi", "playwm", "hjepa"):
         p.error("--compile-rollout applies to --planner cem, mppi, playwm, and hjepa only")
+    if args.shared_history and args.planner not in ("cem", "mppi"):
+        p.error(f"--shared-history applies to --planner cem and mppi only, got {args.planner!r}")
+    if args.shared_history and args.compile_rollout:
+        p.error("--shared-history cannot be combined with --compile-rollout")
     if args.held_out and kind != "swm":
         p.error("--held-out applies to the swm worlds, whose tasks come from --data")
     if args.held_out and args.ckpt is None:
@@ -426,11 +432,11 @@ def make_planner(
     if args.planner == "cem":
         return CEMSolver(model, horizon=args.horizon, num_samples=args.num_samples, topk=args.topk,
                          n_steps=args.n_steps, var_scale=args.var_scale, max_batch=args.max_batch, amp=args.amp,
-                         compile_rollout=compile_rollout)  # fmt: skip
+                         compile_rollout=compile_rollout, shared_history=args.shared_history)  # fmt: skip
     return build_planner(
         args.planner, model, args.horizon, args.num_samples, args.n_steps, args.max_batch,
         intent_mode=cfg.get("intact_mode", "goal_displacement"), noise_std=args.mppi_noise_std, amp=args.amp,
-        compile_rollout=compile_rollout,
+        compile_rollout=compile_rollout, shared_history=args.shared_history,
         playwm_sigma=args.playwm_sigma, playwm_hold=args.playwm_hold, playwm_score=args.playwm_score, seed=args.seed,
     )  # fmt: skip
 
@@ -440,7 +446,8 @@ def main(argv: list[str] | None = None) -> None:
     world = make_world(args)
     config: dict[str, object] = {k: getattr(args, k) for k in (
         "env", "ckpt", "planner", "num_eval", "horizon", "budget", "num_samples", "n_steps", "topk",
-        "warm_start", "far", "held_out", "amp", "max_batch", "compile_rollout", "seed",
+        "warm_start", "far", "held_out", "amp", "max_batch", "compile_rollout", "shared_history",
+        "seed",
     )}  # fmt: skip
     config.update(world.protocol)
     if args.planner == "mppi":
