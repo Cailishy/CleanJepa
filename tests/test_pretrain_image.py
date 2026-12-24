@@ -506,11 +506,13 @@ def test_pretrain_image_resume_into_wsd_cooldown_from_empty_objective_extra(tmp_
 
 
 @pytest.mark.parametrize(
-    "method, independent", [("ijepa", False), ("ijepa", True), ("lejepa", False), ("rdmreg", False)]
+    "method, independent, triton",
+    [("ijepa", False, False), ("ijepa", True, False), ("lejepa", False, False),
+     ("rdmreg", False, False), ("lejepa", False, True), ("rdmreg", False, True)],
 )
 @pytest.mark.parametrize("amp", ["none", "bf16"])
 def test_bench_speed_image_pretrain_smoke(
-    tmp_path: Path, method: str, independent: bool, amp: str
+    tmp_path: Path, method: str, independent: bool, triton: bool, amp: str
 ) -> None:
     out = tmp_path / f"bench_{method}_{amp}.json"
     argv = [
@@ -555,6 +557,9 @@ def test_bench_speed_image_pretrain_smoke(
         "--out",
         str(out),
     ]
+    argv.extend(["--device", "cpu"])
+    if triton:
+        argv.append("--use-triton")
     if independent:
         argv.append("--independent-targets")
     _load_recipe("bench_speed").main(argv)
@@ -562,6 +567,8 @@ def test_bench_speed_image_pretrain_smoke(
     assert result["mode"] == "image_pretrain"
     assert result["method"] == method
     assert result["config"]["independent_targets"] is independent
+    assert result["config"]["use_triton"] is triton
+    assert result["regularizer_kernel"] == (None if method == "ijepa" else "torch")
     assert result["p10_ms"] <= result["median_ms"] <= result["p90_ms"]
     assert result["images_per_s"] > 0.0
     assert result["params_m"] >= 0.0
@@ -585,53 +592,6 @@ def test_pretrain_image_grad_checkpointing_parity(tmp_path: Path) -> None:
         assert torch.allclose(plain_state[key], ckpt_state[key], atol=1e-5, rtol=0.0), (
             f"Activation checkpointing mismatch in {key}"
         )
-
-
-def test_bench_speed_image_pretrain_lejepa_use_triton_smoke(tmp_path: Path) -> None:
-    out = tmp_path / "bench_lejepa_triton.json"
-    argv = [
-        "--mode",
-        "image_pretrain",
-        "--method",
-        "lejepa",
-        "--amp",
-        "none",
-        "--use-triton",
-        "--img-size",
-        "32",
-        "--patch-size",
-        "8",
-        "--embed-dim",
-        "32",
-        "--enc-depth",
-        "1",
-        "--enc-heads",
-        "4",
-        "--pred-dim",
-        "16",
-        "--projector-hidden-dim",
-        "64",
-        "--batch-size",
-        "4",
-        "--num-global-views",
-        "2",
-        "--num-local-views",
-        "2",
-        "--num-proj",
-        "32",
-        "--warmup",
-        "0",
-        "--steps",
-        "2",
-        "--out",
-        str(out),
-    ]
-    _load_recipe("bench_speed").main(argv)
-    result = json.loads(out.read_text(encoding="utf-8"))
-    assert result["mode"] == "image_pretrain"
-    assert result["method"] == "lejepa"
-    assert result["config"]["use_triton"] is True
-    assert result["images_per_s"] > 0.0
 
 
 def test_pretrain_image_masked_relations_shared_prefix_and_val_residuals() -> None:

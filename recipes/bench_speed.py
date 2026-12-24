@@ -97,8 +97,9 @@ from cleanjepa import (
 from cleanjepa.accel import pick_device, synchronize
 from cleanjepa.models import MaskedPredictor
 from cleanjepa.models.vit import TransformerBlock
-from cleanjepa.systems.prefix_attn_kernel import supports_branch_prefix_triton
-from cleanjepa.training import autocast_context, make_grad_scaler
+from cleanjepa.training import autocast_context, make_grad_scaler, multiview_prediction_loss
+
+_TRITON_IMAGE_METHODS: tuple[str, ...] = ("lejepa", "rdmreg")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -204,7 +205,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--use-triton",
         action="store_true",
-        help="image_pretrain lejepa: use fused Triton Epps-Pulley kernel in SIGReg.",
+        help="image_pretrain lejepa/rdmreg: request fused Triton regularizer kernels on CUDA.",
     )
     p.add_argument(
         "--num-frames",
@@ -233,6 +234,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             raise SystemExit(f"--shared-history requires --planner cem/mppi, got {args.planner!r}.")
         if args.compile_rollout:
             raise SystemExit("--shared-history cannot be combined with --compile-rollout.")
+    if args.use_triton:
+        if args.mode != "image_pretrain":
+            raise SystemExit(f"--use-triton requires --mode image_pretrain, got {args.mode!r}.")
+        if args.method not in _TRITON_IMAGE_METHODS:
+            allowed = ", ".join(_TRITON_IMAGE_METHODS)
+            raise SystemExit(
+                f"--use-triton requires --method in ({allowed}), got {args.method!r}."
+            )
     return args
 
 
@@ -249,7 +258,7 @@ def _benchmark_image_pretrain(
     dtype: torch.dtype,
     measure,
 ) -> dict[str, object]:
-    """Build and time one image JEPA pretraining step (ijepa, lejepa, or rdmreg)."""
+    """Build and time one image JEPA pretraining step (ijepa, lejepa, rdmreg, visreg, or svreg)."""
     from cleanjepa.masking import MultiBlock2DMasker, MultiViewGenerator
 
     cuda = device.type == "cuda"
@@ -331,6 +340,7 @@ def _benchmark_image_pretrain(
             ema.update(encoder, momentum=0.996)
 
         num_params = sum(p.numel() for p in params)
+        regularizer_kernel: str | None = None
     else:
         encoder = ViTEncoder(
             args.img_size,
@@ -357,10 +367,24 @@ def _benchmark_image_pretrain(
             global_size=args.img_size,
             local_size=args.img_size,
         )
+        regularizer_kernel = "torch"
+        if cuda and args.use_triton:
+            from cleanjepa.systems import HAS_TRITON
+
+            if HAS_TRITON:
+                regularizer_kernel = "triton"
+        elif device.type == "mps":
+            from cleanjepa.systems.mps_kernels import HAS_MPS_SHADERS, supports_mps_sort
+
+            if (args.method == "lejepa" and HAS_MPS_SHADERS) or (
+                args.method in ("rdmreg", "visreg") and supports_mps_sort(device, args.batch_size)
+            ):
+                regularizer_kernel = "mps"
+        use_triton = regularizer_kernel == "triton"
         if args.method == "lejepa":
-            reg = SIGReg(num_proj=args.num_proj, use_triton=args.use_triton).to(device)
+            reg = SIGReg(num_proj=args.num_proj, use_triton=use_triton).to(device)
         elif args.method == "rdmreg":
-            reg = RDMReg(num_proj=args.num_proj).to(device)
+            reg = RDMReg(num_proj=args.num_proj, use_triton=use_triton).to(device)
         elif args.method == "svreg":
             reg = SVReg(num_proj=args.num_proj).to(device)
         else:
@@ -389,11 +413,10 @@ def _benchmark_image_pretrain(
                 z = (
                     proj_run(feats).reshape(num_views, args.batch_size, -1).transpose(0, 1)
                 )  # (B, V, D)
-                center = z[:, :num_global].mean(dim=1, keepdim=True)
-                pred_loss = (z.float() - center.float()).square().mean()
-                reg_out = reg(z)
-                reg_loss = reg_out[0] if isinstance(reg_out, tuple) else reg_out
-                loss = pred_loss + reg_weight * reg_loss
+            pred_loss, _ = multiview_prediction_loss(z, num_global)
+            reg_out = reg(z)
+            reg_loss = reg_out[0] if isinstance(reg_out, tuple) else reg_out
+            loss = pred_loss + reg_weight * reg_loss
             optimizer.zero_grad(set_to_none=True)
             if scaler is not None and scaler.is_enabled():
                 scaler.scale(loss).backward()
@@ -410,6 +433,7 @@ def _benchmark_image_pretrain(
     return {
         "mode": "image_pretrain",
         "method": args.method,
+        "regularizer_kernel": regularizer_kernel,
         "config": vars(args),
         "median_ms": round(median_ms, 2),
         "p10_ms": round(times_t.quantile(0.1).item(), 2),
@@ -584,6 +608,8 @@ def _build_branch_benchmark(
         return x.reshape(b_shape)
 
     backends = ["sdpa", "packed"]
+    from cleanjepa.systems.prefix_attn_kernel import supports_branch_prefix_triton
+
     if supports_branch_prefix_triton(dim // heads, device, attn_dtype, prefix_len=prefix_len):
         backends.append("triton")
     impls: dict[str, Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = {

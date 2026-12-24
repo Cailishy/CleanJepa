@@ -131,6 +131,7 @@ from cleanjepa.training import (
     load_optimizer_state_dict,
     make_grad_scaler,
     make_lr_schedule,
+    multiview_prediction_loss,
     prepare_save_dir,
     prune_checkpoints,
     resolve_amp,
@@ -411,8 +412,7 @@ def multiview_forward_loss(
         )
 
     z_views_fp32 = z_views.float()  # (B, V, D_proj)
-    z_global_mean = z_views_fp32[:, :num_global].mean(dim=1, keepdim=True)  # (B, 1, D_proj)
-    pred_loss = (z_views_fp32 - z_global_mean).square().mean()
+    pred_loss, z_global_mean = multiview_prediction_loss(z_views_fp32, num_global)
 
     reg_emb = all_gather_with_grad(z_views).float() if gather_reg else z_views_fp32
     reg_loss, extra_stats = reduce_stat_axes(

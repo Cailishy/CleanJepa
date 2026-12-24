@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -14,6 +15,49 @@ from cleanjepa.systems import prefix_attn_kernel
 from cleanjepa.systems.prefix_attn_kernel import supports_branch_prefix_triton
 
 CPU_IMPLS = {"loop", "folded", "shared_prefix_sdpa", "shared_prefix_packed"}
+
+
+@pytest.mark.parametrize("args", [
+    ["--mode", "video_pretrain", "--method", "lejepa"],
+    ["--mode", "image_pretrain", "--method", "ijepa"],
+    ["--mode", "image_pretrain", "--method", "visreg"],
+])
+def test_unrelated_benchmarks_reject_triton_flag(args: list[str]) -> None:
+    with pytest.raises(SystemExit, match="--use-triton"):
+        _load_recipe("bench_speed").parse_args([*args, "--use-triton"])
+
+
+def test_mps_sort_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cleanjepa.systems import mps_kernels
+
+    monkeypatch.setattr(mps_kernels, "HAS_MPS_SHADERS", True)
+    assert mps_kernels.supports_mps_sort(torch.device("mps"), 1024)
+    assert not mps_kernels.supports_mps_sort(torch.device("mps"), 1025)
+    assert not mps_kernels.supports_mps_sort(torch.device("cpu"), 32)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and prefix_attn_kernel.HAS_TRITON), reason="needs CUDA and Triton"
+)
+@pytest.mark.parametrize("method", ["lejepa", "rdmreg"])
+def test_benchmark_cuda_kernel_matches_report(method: str, capsys: pytest.CaptureFixture[str]) -> None:
+    from cleanjepa.systems import rdmreg_kernel, sigreg_kernel
+
+    kernel = (
+        sigreg_kernel._sigreg_phasor_fwd_triton
+        if method == "lejepa" else rdmreg_kernel._rdmreg_chunk_loss_and_scatter_triton
+    )
+    bench = _load_recipe("bench_speed")
+    args = [
+        "--mode", "image_pretrain", "--method", method, "--device", "cuda",
+        "--img-size", "32", "--patch-size", "8", "--embed-dim", "32", "--enc-heads", "4",
+        "--enc-depth", "1", "--batch-size", "4", "--num-proj", "32", "--warmup", "0", "--steps", "1",
+    ]
+    for flags, expected in [([], "torch"), (["--use-triton"], "triton")]:
+        with patch.object(kernel, "run", wraps=kernel.run) as launch:
+            bench.main(args + flags)
+        assert launch.called == bool(flags)
+        assert json.loads(capsys.readouterr().out)["regularizer_kernel"] == expected
 
 
 @pytest.mark.parametrize(("prefix_len", "depth"), [(6, 2), (0, 2), (6, 1), (0, 1)])

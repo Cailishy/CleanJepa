@@ -499,6 +499,15 @@ def make_lr_schedule(
     )
 
 
+def multiview_prediction_loss(z: torch.Tensor, num_global: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return FP32 MSE over (B, V, D) and the differentiable global center (B, 1, D)."""
+    if not 1 <= num_global <= z.size(1):
+        raise ValueError(f"Expected 1 <= num_global <= {z.size(1)}, got {num_global}.")
+    z = z.float()
+    center = z[:, :num_global].mean(dim=1, keepdim=True)
+    return (z - center).square().mean(), center
+
+
 def call_regularizer(reg_fn: nn.Module, emb: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
     """Invoke a regularizer returning either a scalar Tensor or `(loss, stats_dict)`."""
     out = reg_fn(emb)

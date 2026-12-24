@@ -38,6 +38,12 @@ HAS_MPS_SHADERS: bool = (
 _MAX_PHASOR_KNOTS = 65
 _MAX_BITONIC_B = 1024
 
+
+def supports_mps_sort(device: torch.device, batch_size: int) -> bool:
+    """Whether the Metal sorting kernel can process groups of B samples on device."""
+    return device.type == "mps" and HAS_MPS_SHADERS and batch_size <= _MAX_BITONIC_B
+
+
 _MSL_SOURCE = r"""
 #include <metal_stdlib>
 using namespace metal;
@@ -685,10 +691,7 @@ def mps_rdmreg_loss(
             "target and proj_dirs must not require gradients."
         )
 
-    can_use_mps = (
-        use_mps and HAS_MPS_SHADERS and z_3d.device.type == "mps" and z_3d.size(1) <= _MAX_BITONIC_B
-    )
-    if not can_use_mps:
+    if not use_mps or not supports_mps_sort(z_3d.device, z_3d.size(1)):
         return fused_rdmreg_loss(z, target, proj_dirs, proj_chunk_size=chunk_size, use_triton=False)
 
     with disable_autocast(z_3d.device):
@@ -846,10 +849,7 @@ def mps_visreg_shape_loss(
         )
 
     with disable_autocast(normalized.device):
-        can_use_mps = (
-            use_mps and HAS_MPS_SHADERS and normalized.device.type == "mps" and B <= _MAX_BITONIC_B
-        )
-        if not can_use_mps:
+        if not use_mps or not supports_mps_sort(normalized.device, B):
             projected = (normalized.float() @ proj_dirs.float()).sort(dim=1).values
             return (projected - target_quantiles.float().view(1, B, 1)).square().mean()
         if torch.is_grad_enabled() and normalized.requires_grad:

@@ -11,6 +11,7 @@ from cleanjepa.training import (
     append_jsonl,
     autocast_context,
     make_grad_scaler,
+    multiview_prediction_loss,
     prepare_save_dir,
     prune_checkpoints,
     resolve_amp,
@@ -18,6 +19,19 @@ from cleanjepa.training import (
     seed_epoch,
     warmup_cosine,
 )
+
+
+def test_multiview_loss_keeps_global_center_and_gradient_in_fp32() -> None:
+    z = torch.tensor([256, 258, 260, 258], dtype=torch.bfloat16).view(1, 4, 1).requires_grad_()
+    loss, center = multiview_prediction_loss(z, 2)
+    # The midpoint of the two global views is not representable in BF16.
+    torch.testing.assert_close(center, torch.tensor([[[257.0]]]))
+    torch.testing.assert_close(loss, torch.tensor(3.0))
+    (grad,) = torch.autograd.grad(loss, z)
+    torch.testing.assert_close(grad.flatten().float(), torch.tensor([-1.5, -0.5, 1.5, 0.5]))
+    for n in (0, 5):
+        with pytest.raises(ValueError, match="num_global"):
+            multiview_prediction_loss(z, n)
 
 
 def test_resume_mismatches_free_legacy_and_scoped_keys():
