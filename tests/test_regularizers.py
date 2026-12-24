@@ -903,6 +903,32 @@ def test_sigreg_use_triton_matches_reference_forward_and_backward(quadrature, sh
     assert torch.allclose(emb_tri.grad, emb_ref.grad, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("use_triton", [False, True])
+def test_sigreg_batch_major_matches_per_view_and_contiguous_gelu_grad(use_triton: bool):
+    B, V, D, reg = 6, 3, 16, SIGReg(num_proj=16, use_triton=use_triton)
+    h = torch.randn(B, V, D, generator=torch.Generator().manual_seed(7)).requires_grad_(True)
+    z = torch.nn.functional.gelu(h)
+    seen: list[torch.Tensor] = []
+    z.register_hook(seen.append)
+    torch.manual_seed(11)
+    loss = reg(z)
+    loss.backward()
+    h_views = [h.detach()[:, v].contiguous().requires_grad_(True) for v in range(V)]
+    z_views = [torch.nn.functional.gelu(hv) for hv in h_views]
+    torch.manual_seed(11)
+    dirs = torch.nn.functional.normalize(torch.randn(D, reg.num_proj), dim=0, eps=1e-12)
+    ang = [(zv @ dirs).unsqueeze(-1) * reg.t for zv in z_views]
+    err = [(a.cos().mean(0) - reg.phi).square() + a.sin().mean(0).square() for a in ang]
+    ref = torch.stack([(e @ reg.weights).mean() * B for e in err]).mean()
+    ref_z = torch.stack(torch.autograd.grad(ref, z_views, retain_graph=True), dim=1)
+    ref_h = torch.stack(torch.autograd.grad(ref, h_views), dim=1)
+    assert len(seen) == 1 and seen[0].is_contiguous() and seen[0].stride() == z.stride()
+    assert torch.allclose(loss, ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(seen[0], ref_z, atol=1e-5, rtol=1e-5)
+    assert h.grad is not None and torch.isfinite(h.grad).all()
+    assert torch.allclose(h.grad, ref_h, atol=1e-5, rtol=1e-5)
+
+
 def test_sigreg_use_triton_cuda_matches_reference():
     from cleanjepa.systems import HAS_TRITON
 

@@ -51,9 +51,9 @@ class SIGReg(nn.Module):
         knots: Number of quadrature points (default: 17 for trapezoid, 7 positive nodes for hermite).
         num_proj: Number of random 1D unit projections per forward pass.
         token_mode: How to handle 4D token tensors (B, T, N, D):
-            - "framemean": average over N tokens first -> (T, B, D), matching CLS SIGReg strength
+            - "framemean": average over N tokens first -> (B, T, D), matching CLS SIGReg strength
               while allowing static background tokens to stay still.
-            - "per_position": apply SIGReg independently per spatial position -> (T * N, B, D).
+            - "per_position": apply SIGReg independently per spatial position -> (B, T * N, D).
         quadrature: "trapezoid" (uniform grid on [0, 3], the LeWM reference) or "hermite" (cheaper,
             but inaccurate far from N(0, 1); see the module docstring).
         use_triton: When True, delegate the Epps-Pulley statistic to
@@ -105,18 +105,20 @@ class SIGReg(nn.Module):
         self.register_buffer("weights", weights)
 
     def _epps_pulley(self, x: torch.Tensor) -> torch.Tensor:
-        """x: (G, B, D) where B is the sample (batch) axis."""
+        """x: (B, G, D) where B is the sample (batch) axis."""
         x = x.float()
         proj_dirs = torch.randn(x.size(-1), self.num_proj, device=x.device, dtype=x.dtype)
         proj_dirs = proj_dirs / proj_dirs.norm(p=2, dim=0, keepdim=True).clamp_min(1e-12)
 
-        proj = x @ proj_dirs  # (G, B, num_proj)
+        # Project in batch-major (B, G, D) so backward yields contiguous batch-major gradients;
+        # fused/MPS kernels take (G, B, P) and fold transpose(0, 1) back to (B, G * P) zero-copy.
+        proj = x @ proj_dirs  # (B, G, num_proj)
         if proj.device.type == "mps":
             from cleanjepa.systems.mps_kernels import HAS_MPS_SHADERS, mps_sigreg_epps_pulley
 
             if HAS_MPS_SHADERS:
                 return mps_sigreg_epps_pulley(
-                    proj,
+                    proj.transpose(0, 1),
                     self.t,
                     self.weights,
                     self.phi,
@@ -124,7 +126,7 @@ class SIGReg(nn.Module):
                 )
         if self._fused_epps_pulley is not None:
             return self._fused_epps_pulley(
-                proj,
+                proj.transpose(0, 1),
                 self.t,
                 self.weights,
                 self.phi,
@@ -132,10 +134,10 @@ class SIGReg(nn.Module):
                 uniform_step=self._uniform_step,
             )
 
-        # (G, B, num_proj, knots)
+        # (B, G, num_proj, knots)
         x_t = proj.unsqueeze(-1) * self.t
-        err = (x_t.cos().mean(dim=-3) - self.phi).square() + x_t.sin().mean(dim=-3).square()
-        statistic = (err @ self.weights) * x.size(-2)
+        err = (x_t.cos().mean(dim=0) - self.phi).square() + x_t.sin().mean(dim=0).square()
+        statistic = (err @ self.weights) * x.size(0)
         return statistic.mean()
 
     def forward(self, emb: torch.Tensor) -> torch.Tensor:
@@ -146,12 +148,12 @@ class SIGReg(nn.Module):
     def _forward_fp32(self, emb: torch.Tensor) -> torch.Tensor:
         """emb: FP32 (B, D), (B, T, D), or (B, T, N, D) -> scalar loss."""
         if emb.ndim == 2:
-            return self._epps_pulley(emb.unsqueeze(0))
+            return self._epps_pulley(emb.unsqueeze(1))
         if emb.ndim == 3:
-            return self._epps_pulley(emb.transpose(0, 1))
+            return self._epps_pulley(emb)
         if emb.ndim == 4:
             B, T, N, D = emb.shape
             if self.token_mode == "framemean":
-                return self._epps_pulley(emb.mean(dim=2).transpose(0, 1))
-            return self._epps_pulley(emb.permute(1, 2, 0, 3).reshape(T * N, B, D))
+                return self._epps_pulley(emb.mean(dim=2))
+            return self._epps_pulley(emb.reshape(B, T * N, D))
         raise ValueError(f"Expected 2D, 3D, or 4D tensor, got shape {tuple(emb.shape)}")
