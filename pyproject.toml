@@ -54,6 +54,13 @@ dev = [
     "ruff>=0.4",
 ]
 
+# Linux x86-64 CUDA developer environment (not package runtime extras; see CONTRIBUTING.md).
+[dependency-groups]
+cuda-dev = [
+    "torch==2.8.0+cu128",
+    "triton==3.4.0",
+]
+
 [tool.setuptools.packages.find]
 include = ["cleanjepa*"]
 

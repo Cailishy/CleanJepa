@@ -10,6 +10,40 @@ cd CleanJepa
 pip install -e ".[dev,wm]"
 ```
 
+Keep model math and the reference implementation in PyTorch. Start with vectorization,
+SDPA, AMP and `torch.compile`. Compare an optional kernel against the fastest equivalent
+native path, including backward for training. Preserve a PyTorch fallback on unsupported
+devices and propagate execution errors.
+
+Install [runtime extras](pyproject.toml) for the workload you use. The `video` extra adds
+PyAV, `kernels` adds Triton for custom CUDA kernels, and `fp8` adds TorchAO. A PyTorch
+wheel may already install Triton. Installing it does not select a CleanJepa kernel.
+
+### Linux x86-64 CUDA developer setup
+
+Use the `cuda-dev` dependency group to reproduce the CUDA 12.8 development stack with
+Python 3.11. These pins apply only to the development environment.
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+python -m pip install "pip>=25.1"
+python -m pip install --group cuda-dev --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -e ".[dev,wm,video,kernels]"
+```
+
+Run CUDA parity tests and compare the available branch implementations.
+
+```bash
+CLEANJEPA_TEST_CUDA=1 pytest -k cuda
+python recipes/bench_speed.py --mode branches --device cuda --amp bf16 --batch-size 4 \
+  --pred-depth 2 --pred-dim 256 --pred-heads 4 --num-targets 4 --warmup 5 --steps 10
+```
+
+For `--mode image_pretrain`, compare `--method lejepa` or `--method rdmreg` with and
+without `--use-triton`. The JSON field `config.use_triton` records the request.
+`regularizer_kernel` identifies the implementation for that statistic only. Branch
+benchmarks select all supported backends automatically.
+
 ## Migrating from 1.x
 
 Start from your existing PyTorch loop. Keep your optimizer, checkpoint and EMA update order.
@@ -33,9 +67,6 @@ Use `StepProfiler.stage` around individual stages of the real loop. Include fetc
 batch and transferring it to the device. Compare this trace with `estimate_plan_cost` at
 fixed batch size, varying one axis at a time. A plan describes legal work. Its FLOPs and
 activation estimates cannot predict kernel launch overhead or measured peak allocation.
-
-Optional extras (`vision`, `video`, `multimodal`, `wm`, `kernels`, `logging`, `dev`) are defined
-in `pyproject.toml`.
 
 ## Guidelines
 
