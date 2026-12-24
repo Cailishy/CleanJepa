@@ -1727,6 +1727,47 @@ def test_masked_predictor_forward_relations_semantics_errors_and_order():
             fr(ctx, rels)
 
 
+def test_masked_predictor_batched_dropout_and_custom_blocks():
+    from cleanjepa import check_step_equivalence
+
+    class _NoOutputStart(torch.nn.Module):
+        def __init__(self, blk):
+            super().__init__()
+            self.blk = blk
+
+        def forward(self, x):
+            return self.blk(x)
+
+    torch.manual_seed(0)
+    B, N, Mc, K, Mb, D, Dp = 2, 16, 4, 3, 3, 12, 16
+    pred = MaskedPredictor(N, D, pred_dim=Dp, depth=2, heads=2)
+    ctx, tgt = torch.randn(B, Mc, D, requires_grad=True), torch.randn(B, K, Mb, D)
+    perm = torch.stack([torch.randperm(N) for _ in range(B)])
+    ctx_idx, tgt_3d = perm[:, :Mc], perm[:, Mc : Mc + K * Mb].reshape(B, K, Mb)
+    assert torch.equal(pred(ctx, ctx_idx, tgt_3d[:, :1])[:, 0], pred(ctx, ctx_idx, tgt_3d[:, 0]))
+
+    def _run(batched: bool, seed: int = 123):
+        torch.manual_seed(seed)
+        out = (
+            pred(ctx, ctx_idx, tgt_3d)
+            if batched
+            else torch.stack([pred(ctx, ctx_idx, tgt_3d[:, k]) for k in range(K)], dim=1)
+        )
+        return out, (out - tgt).square().mean()
+
+    cases = (
+        ([TransformerBlock(Dp, 2, dropout=0.25) for _ in range(2)], True),
+        ([_NoOutputStart(TransformerBlock(Dp, 2)) for _ in range(2)], False),
+    )
+    for blocks, stochastic in cases:
+        pred.blocks = torch.nn.ModuleList(blocks).train()
+        eq = check_step_equivalence(
+            lambda: _run(False), lambda: _run(True), [*pred.parameters(), ctx], atol=1e-6, rtol=1e-5
+        )
+        assert eq.passed, eq
+        assert not stochastic or not torch.allclose(_run(True, 123)[0], _run(True, 124)[0])
+
+
 def test_ar_predictor_predict_branches_parity_and_isolation():
     from cleanjepa import check_step_equivalence, check_visibility
 

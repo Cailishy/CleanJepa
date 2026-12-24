@@ -171,20 +171,6 @@ class MaskedPredictor(nn.Module):
             error_msgs,
         )
 
-    def _run_transformer(
-        self, x: torch.Tensor, ctx_len: int, *, num_target_blocks: int = 1
-    ) -> torch.Tensor:
-        """Run Transformer blocks on `(B_eff, Mc + Mt, D_p)` and project `(B_eff, Mt, D)`."""
-        for i, blk in enumerate(self.blocks):
-            # Skip the final MLP on K copies of the context. Keep single-block GEMM shapes
-            # unchanged for bitwise compatibility with legacy predictors.
-            if num_target_blocks > 1 and i == len(self.blocks) - 1:
-                x = blk(x, output_start=ctx_len)
-                ctx_len = 0
-            else:
-                x = blk(x)
-        return self.out_proj(self.norm(x[:, ctx_len:]))
-
     def _predict_single(
         self,
         ctx_emb: torch.Tensor,
@@ -196,23 +182,20 @@ class MaskedPredictor(nn.Module):
         backend: str = "auto",
     ) -> torch.Tensor:
         """Predict one `(B, Mt)` block with `ctx_emb` `(B, Mc, D_p)` -> `(B, Mt, D)`."""
-        D_p = pos.size(-1)
-        tgt_pos = torch.gather(pos, 1, tgt_idx.unsqueeze(-1).expand(-1, -1, D_p))  # (B, Mt, D_p)
-        tgt_emb = mask_token + tgt_pos  # (B, Mt, D_p)
         if not context_reads_target:
-            out = execute_branch_transformer(
-                self.blocks,
+            return self._predict_blocks_batched(
                 ctx_emb,
-                tgt_emb.unsqueeze(1),
-                visibility="isolated",
+                pos,
+                tgt_idx.unsqueeze(1),
+                mask_token,
                 context_reads_target=False,
                 backend=backend,
-                norm=self.norm,
-                out_proj=self.out_proj,
-            )
-            return out.squeeze(1)  # (B, Mt, D)
+            ).squeeze(1)
+        tgt_emb = mask_token + gather_tokens(pos, tgt_idx)  # (B, Mt, D_p)
         x = torch.cat([ctx_emb, tgt_emb], dim=1)  # (B, Mc + Mt, D_p)
-        return self._run_transformer(x, ctx_emb.size(1))  # (B, Mt, D)
+        for blk in self.blocks:
+            x = blk(x)
+        return self.out_proj(self.norm(x[:, ctx_emb.size(1) :]))  # (B, Mt, D)
 
     def _predict_blocks_batched(
         self,
@@ -226,32 +209,23 @@ class MaskedPredictor(nn.Module):
     ) -> torch.Tensor:
         """Predict `K` equal-length target blocks `(B, K, Mb)` independently -> `(B, K, Mb, D)`.
 
-        Uses shared-prefix `O(C^2 + K(CM + M^2))` execution via `execute_branch_transformer` when
-        `context_reads_target=False`, and folds `K` into the batch dimension when
-        `context_reads_target=True` (matching official bidirectional per-block I-JEPA).
+        Dispatches both `context_reads_target=False` (shared-prefix `O(C^2 + K(CM + M^2))`) and
+        `context_reads_target=True` (folded-batch, or eager fallback for custom/dropout blocks)
+        through `execute_branch_transformer`.
         """
-        B, M_ctx, D_p = ctx_emb.shape
-        _, K, M_blk = tgt_blocks.shape
-        flat_idx = tgt_blocks.reshape(B, K * M_blk)  # (B, K * Mb)
-        tgt_idx_exp = flat_idx.unsqueeze(-1).expand(-1, -1, D_p)
-        tgt_pos = torch.gather(pos, 1, tgt_idx_exp)  # (B, K * Mb, D_p)
-        tgt_emb = (mask_token + tgt_pos).reshape(B, K, M_blk, D_p)
-        if not context_reads_target:
-            return execute_branch_transformer(
-                self.blocks,
-                ctx_emb,
-                tgt_emb,
-                visibility="isolated",
-                context_reads_target=False,
-                backend=backend,
-                norm=self.norm,
-                out_proj=self.out_proj,
-            )
-        # Keep the context as a broadcast view until cat. Flattening B and K first copies it.
-        ctx_rep = ctx_emb.unsqueeze(1).expand(-1, K, -1, -1)  # (B, K, Mc, D_p)
-        x = torch.cat([ctx_rep, tgt_emb], dim=2).flatten(0, 1)  # (B * K, Mc + Mb, D_p)
-        out = self._run_transformer(x, M_ctx, num_target_blocks=K)  # (B * K, Mb, D)
-        return out.reshape(B, K, M_blk, -1)  # (B, K, Mb, D)
+        tgt_emb = mask_token + gather_tokens(pos, tgt_blocks)  # (B, K, Mb, D_p)
+        return execute_branch_transformer(
+            self.blocks,
+            ctx_emb,
+            tgt_emb,
+            visibility="isolated",
+            context_reads_target=context_reads_target,
+            # Keep single-block GEMM shapes unchanged when K == 1 and context_reads_target=True.
+            skip_final_prefix_mlp=tgt_blocks.size(1) > 1 or not context_reads_target,
+            backend=backend,
+            norm=self.norm,
+            out_proj=self.out_proj,
+        )
 
     def forward_relations(
         self,
@@ -397,11 +371,9 @@ class MaskedPredictor(nn.Module):
         ctx_reads_tgt = (
             self.context_reads_target if context_reads_target is None else bool(context_reads_target)
         )
-        B, M_ctx, _ = ctx_tokens.shape
-        D_p = self.pos_embed.size(-1)
+        B, _, _ = ctx_tokens.shape
         pos = self.pos_embed.expand(B, -1, -1)  # (B, N, D_p)
-        ctx_pos = torch.gather(pos, 1, ctx_idx.unsqueeze(-1).expand(-1, -1, D_p))  # (B, Mc, D_p)
-        ctx_emb = self.in_proj(ctx_tokens) + ctx_pos  # (B, Mc, D_p)
+        ctx_emb = self.in_proj(ctx_tokens) + gather_tokens(pos, ctx_idx)  # (B, Mc, D_p)
         mask_token = self.mask_token[mask_group]  # (1, D_p)
 
         if isinstance(tgt_idx, torch.Tensor):
