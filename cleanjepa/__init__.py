@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 # Acceleration
 from cleanjepa.accel import (
     enable_determinism,
@@ -276,19 +278,13 @@ from cleanjepa.retrieval import (
     zeroshot_evaluate,
 )
 
-# Systems scaling & kernels
+# Systems scaling & kernels (optional CUDA/Triton exports resolved lazily via PEP 562)
 from cleanjepa.systems import (
     FP8_RECIPES,
-    HAS_TRITON,
     apply_activation_checkpointing,
     apply_fp8,
     apply_fsdp2,
     default_fp8_module_filter,
-    fused_apply_rope,
-    fused_apply_rope_qk,
-    fused_branch_prefix_attention,
-    fused_rdmreg_loss,
-    fused_sigreg_epps_pulley,
     strip_fp8_tensor,
 )
 
@@ -297,6 +293,16 @@ from cleanjepa.utils import eval_mode
 
 # Worlds
 from cleanjepa.worlds import Grid9World
+
+if TYPE_CHECKING:
+    from cleanjepa.systems import (
+        HAS_TRITON,
+        fused_apply_rope,
+        fused_apply_rope_qk,
+        fused_branch_prefix_attention,
+        fused_rdmreg_loss,
+        fused_sigreg_epps_pulley,
+    )
 
 __version__ = "1.1.0"
 
@@ -543,3 +549,17 @@ __all__ = [
     # Worlds
     "Grid9World",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from cleanjepa import systems
+
+    value = getattr(systems, name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

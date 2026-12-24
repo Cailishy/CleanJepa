@@ -36,11 +36,7 @@ from cleanjepa.relations import (
     _plan_branch_shape,
     visibility_attention_mask,
 )
-from cleanjepa.systems.prefix_attn_kernel import (
-    HAS_TRITON,
-    _branch_prefix_attention_pytorch,
-    _fused_branch_prefix_attention_unchecked,
-)
+from cleanjepa.systems._prefix_sdpa import _branch_prefix_attention_pytorch
 from cleanjepa.systems.scaling import _is_checkpointed_class_forward
 
 T = TypeVar("T")
@@ -77,14 +73,11 @@ def _resolve_shared_prefix_backend(
         and prefix_len + num_branches * branch_len <= _PACKED_AUTO_MAX_SEQ_LEN
     ):
         return "packed"
-    if (
-        not torch.is_grad_enabled()
-        and HAS_TRITON
-        and is_cuda
-        and prefix_len > 0
-        and num_branches > 1
-    ):
-        return "triton"
+    if is_cuda and prefix_len > 0 and num_branches > 1 and not torch.is_grad_enabled():
+        from cleanjepa.systems.prefix_attn_kernel import HAS_TRITON
+
+        if HAS_TRITON:
+            return "triton"
     return "sdpa"
 
 
@@ -146,7 +139,9 @@ def _dispatch_branch_prefix_attention(
         )[C:]
         out = F.scaled_dot_product_attention(q_flat, k_all, v_all, attn_mask=mask)
         return out.reshape(B, H, K, M, Dh).transpose(1, 2)
-    if resolved == "triton":
+    if resolved == "triton" and q_b.is_cuda and C > 0:
+        from cleanjepa.systems.prefix_attn_kernel import _fused_branch_prefix_attention_unchecked
+
         return _fused_branch_prefix_attention_unchecked(
             q_b, k_p, v_p, k_b, v_b, causal_branches=causal_branches, use_triton=True
         )

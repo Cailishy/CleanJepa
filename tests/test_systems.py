@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import copy
+import subprocess
 import sys
+import textwrap
 import types
+from pathlib import Path
 
 import pytest
 import torch
@@ -1009,3 +1012,32 @@ def test_mps_matmul_matches_cpu():
     torch.mps.synchronize()
     expected = x.cpu() @ x.cpu()
     assert torch.allclose((x @ x).cpu(), expected, atol=1e-4, rtol=1e-4)
+
+
+def test_cpu_attention_defers_optional_kernels() -> None:
+    code = """
+        import sys
+        import torch
+        before = set(sys.modules)
+        import cleanjepa as cj
+
+        p = torch.ones(1, 1, 3, 8)
+        b = torch.ones(1, 2, 1, 2, 8)
+        with torch.no_grad():
+            for backend in ("auto", "sdpa", "triton"):
+                _, out = cj.shared_prefix_sdpa(p, p, p, b, b, b, backend=backend)
+                torch.testing.assert_close(out, b)
+
+        loaded = set(sys.modules) - before
+        assert "triton" not in loaded
+        assert not any(m.startswith("cleanjepa.systems.") and "kernel" in m for m in loaded)
+        assert "HAS_TRITON" in dir(cj) and "fused_branch_prefix_attention" in dir(cj.systems)
+        from cleanjepa import HAS_TRITON, fused_branch_prefix_attention
+        from cleanjepa.systems import prefix_attn_kernel
+        assert isinstance(HAS_TRITON, bool)
+        assert fused_branch_prefix_attention is prefix_attn_kernel.fused_branch_prefix_attention
+        assert cj.systems.fused_branch_prefix_attention is fused_branch_prefix_attention
+    """
+    subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(code)], cwd=Path(__file__).parents[1], check=True
+    )
