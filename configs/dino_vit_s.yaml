@@ -1,0 +1,62 @@
+# DINO ViT-S/16 preset (Caron et al., 2021: multi-view self-distillation with EMA teacher + centering)
+# Run: python recipes/pretrain_image.py --config configs/dino_vit_s.yaml --data.path /path/to/imagenet
+encoder:
+  name: vit
+  img_size: 224
+  patch_size: 16
+  embed_dim: 384
+  depth: 12
+  heads: 6
+  extra:
+    use_cls_token: true
+
+masking:
+  name: multiview
+  num_global_views: 2
+  num_local_views: 6
+  extra:
+    global_scale: [0.4, 1.0]
+    local_scale: [0.05, 0.4]
+    hflip_prob: 0.5
+    color_jitter: 0.4
+
+objective:
+  name: dino
+  ema_start: 0.996
+  ema_end: 1.0
+  extra:
+    use_projector: true
+    proj_dim: 2048
+    proj_hidden_dim: 2048
+    teacher_temp: 0.04
+    student_temp: 0.1
+    center_momentum: 0.9
+
+optim:
+  optimizer: adamw
+  lr: 5.0e-4
+  min_lr: 1.0e-6
+  weight_decay: 0.04
+  weight_decay_end: 0.4
+  warmup_epochs: 10
+  betas: [0.9, 0.95]
+  grad_clip: 1.0
+  schedule: cosine
+
+data:
+  source: imagefolder
+  batch_size: 128
+  num_workers: 8
+  split: train
+
+system:
+  amp: bf16
+  compile: false
+  seed: 42
+  device: auto
+
+epochs: 100
+save_dir: runs/dino_vit_s
+log_every: 50
+eval_every: 1
+keep_last: 0

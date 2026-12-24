@@ -312,25 +312,57 @@ def test_execute_branch_transformer_equivalence_all_modes(
 
 def test_execute_branch_transformer_packed_vs_sdpa_and_auto_dispatch() -> None:
     assert VALID_ATTENTION_BACKENDS == ("auto", "packed", "sdpa", "triton")
-    # Deterministic auto-dispatch policy.
-    assert _resolve_shared_prefix_backend(
-        "auto", prefix_len=128, num_branches=8, branch_len=16, is_cuda=False
-    ) == "packed"
-    assert _resolve_shared_prefix_backend(
-        "auto", prefix_len=256, num_branches=8, branch_len=64, is_cuda=False
-    ) == "packed"
-    assert _resolve_shared_prefix_backend(
-        "auto", prefix_len=256, num_branches=16, branch_len=64, is_cuda=False
-    ) == "sdpa"
-    assert _resolve_shared_prefix_backend(
-        "auto", prefix_len=64, num_branches=1, branch_len=16, is_cuda=False
-    ) == "sdpa"
-    assert _resolve_shared_prefix_backend(
-        "auto", prefix_len=0, num_branches=4, branch_len=16, is_cuda=False
-    ) == "sdpa"
-    assert _resolve_shared_prefix_backend(
-        "sdpa", prefix_len=128, num_branches=8, branch_len=16, is_cuda=False
-    ) == "sdpa"
+    # Deterministic auto-dispatch policy via select_shared_prefix_backend.
+    assert (
+        _resolve_shared_prefix_backend(
+            "auto", batch_size=4, prefix_len=128, num_branches=8, branch_len=16,
+            dim=256, num_heads=4, is_cuda=False,
+        )
+        == "packed"
+    )
+    assert (
+        _resolve_shared_prefix_backend(
+            "auto", batch_size=4, prefix_len=512, num_branches=4, branch_len=64,
+            dim=256, num_heads=4, is_cuda=False,
+        )
+        == "packed"
+    )
+    # High cross-branch overhead ratio (2.57x > 2.5x) switches off packed even at C + KM = 768.
+    assert (
+        _resolve_shared_prefix_backend(
+            "auto", batch_size=4, prefix_len=256, num_branches=8, branch_len=64,
+            dim=256, num_heads=4, is_cuda=False,
+        )
+        == "sdpa"
+    )
+    assert (
+        _resolve_shared_prefix_backend(
+            "auto", batch_size=4, prefix_len=256, num_branches=16, branch_len=64,
+            dim=256, num_heads=4, is_cuda=False,
+        )
+        == "sdpa"
+    )
+    assert (
+        _resolve_shared_prefix_backend(
+            "auto", batch_size=4, prefix_len=64, num_branches=1, branch_len=16,
+            dim=256, num_heads=4, is_cuda=False,
+        )
+        == "sdpa"
+    )
+    assert (
+        _resolve_shared_prefix_backend(
+            "auto", batch_size=4, prefix_len=0, num_branches=4, branch_len=16,
+            dim=256, num_heads=4, is_cuda=False,
+        )
+        == "sdpa"
+    )
+    assert (
+        _resolve_shared_prefix_backend(
+            "sdpa", batch_size=4, prefix_len=128, num_branches=8, branch_len=16,
+            dim=256, num_heads=4, is_cuda=False,
+        )
+        == "sdpa"
+    )
 
     # Direct packed vs sdpa parity for both C > 0 and C == 0.
     torch.manual_seed(9)

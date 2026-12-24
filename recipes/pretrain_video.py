@@ -80,6 +80,7 @@ from cleanjepa import (
     build_objective,
     build_predictor,
     cleanup_distributed,
+    diagnose_training_step,
     enable_fast_math,
     eval_mode,
     gather_tokens,
@@ -464,14 +465,16 @@ def validate(
     if total_samples == 0:
         return {}
     all_diag = torch.cat(diag_batches, dim=0)
-    diag = latent_diagnostics(all_diag)
+    report = diagnose_training_step(all_diag)
     return {
         "val_loss": sum_loss / total_samples,
         "val_pred_loss": sum_pred / total_samples,
         "val_reg_loss": sum_reg / total_samples,
         "val_cos_sim": sum_cos / total_samples,
-        "val_eff_rank": float(diag["eff_rank"].item()),
-        "val_emb_std": float(diag["emb_std"].item()),
+        "val_eff_rank": report.effective_rank,
+        "val_emb_std": report.emb_std,
+        "val_isotropy": report.isotropy,
+        "val_top1_energy": report.top1_energy,
     }
 
 

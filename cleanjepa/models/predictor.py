@@ -261,8 +261,21 @@ class ARPredictor(nn.Module):
         h_p = prefix + self.frame_pos[:, :T_p]  # (B, T_p, D)
         h_b = branches + self.frame_pos[:, T_p : T_p + T_b].unsqueeze(1)  # (B, K, T_b, D)
         num_layers = len(self.layers)
-        resolved = _resolve_shared_prefix_backend(
-            backend, prefix_len=T_p, num_branches=K, branch_len=T_b, is_cuda=prefix.is_cuda
+        resolved = (
+            _resolve_shared_prefix_backend(
+                backend,
+                batch_size=B,
+                prefix_len=T_p,
+                num_branches=K,
+                branch_len=T_b,
+                dim=self.layers[0].heads * self.layers[0].dim_head,
+                num_heads=self.layers[0].heads,
+                is_cuda=prefix.is_cuda,
+                causal=True,
+                bytes_per_elem=prefix.element_size(),
+            )
+            if num_layers > 0
+            else backend
         )
 
         for layer_idx, blk in enumerate(self.layers):

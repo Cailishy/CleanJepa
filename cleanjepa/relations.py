@@ -292,6 +292,71 @@ def plan_execution(
     return plans
 
 
+@dataclass(frozen=True)
+class ReusePlan:
+    """Unified semantic reuse analysis derived from a `PredictionGraph`.
+
+    Attributes:
+        encode_order: Ordered unique representation nodes to encode once per step.
+        grad_nodes: Nodes that require autograd (used as a source or differentiable target).
+        no_grad_nodes: Nodes appearing exclusively as stop-gradient targets.
+        projection_groups: Groups of relation names sharing the same `source` node that can reuse
+            local pre-masking projections (e.g. patch/tubelet embeddings) even across distinct
+            `source_indices`.
+        execution_plans: Ordered legal `ExecutionPlan`s derived from `plan_execution(graph)`.
+    """
+
+    encode_order: tuple[str, ...]
+    grad_nodes: frozenset[str]
+    no_grad_nodes: frozenset[str]
+    projection_groups: tuple[tuple[str, ...], ...]
+    execution_plans: tuple[ExecutionPlan, ...]
+
+
+def analyze_reuse(
+    graph_or_relations: PredictionGraph | Sequence[PredictionRelation],
+) -> ReusePlan:
+    """Derive encoding, local-projection, and branch-execution reuse from graph semantics.
+
+    Performs pure semantic analysis with zero runtime tensor comparisons:
+    - `encode_order`: unique nodes from `graph.nodes()` in first-appearance order.
+    - `grad_nodes` / `no_grad_nodes`: any node referenced as a `source` or a target with
+      `stop_gradient_target=False` requires autograd; nodes used solely as stop-gradient targets
+      are placed in `no_grad_nodes`.
+    - `projection_groups`: partitions relation names by `rel.source` in first-appearance order so
+      local pre-masking projections can run once per source node.
+    - `execution_plans`: `tuple(plan_execution(graph))`.
+
+    Args:
+        graph_or_relations: `PredictionGraph` or non-empty sequence of `PredictionRelation`s.
+
+    Returns:
+        `ReusePlan` summarizing all legal reuse opportunities across the graph.
+    """
+    graph = (
+        graph_or_relations
+        if isinstance(graph_or_relations, PredictionGraph)
+        else PredictionGraph(tuple(graph_or_relations))
+    )
+    encode_order = graph.nodes()
+    grad_set: set[str] = set()
+    by_source: dict[str, list[str]] = {}
+    for rel in graph.relations:
+        grad_set.add(rel.source)
+        if not rel.stop_gradient_target:
+            grad_set.add(rel.target)
+        by_source.setdefault(rel.source, []).append(rel.name)
+    grad_nodes = frozenset(grad_set)
+    no_grad_nodes = frozenset(node for node in encode_order if node not in grad_nodes)
+    return ReusePlan(
+        encode_order=encode_order,
+        grad_nodes=grad_nodes,
+        no_grad_nodes=no_grad_nodes,
+        projection_groups=tuple(tuple(names) for names in by_source.values()),
+        execution_plans=tuple(plan_execution(graph)),
+    )
+
+
 def _plan_branch_shape(
     plan: ExecutionPlan, batch_size: int, prefix_len: int, branch_len: int
 ) -> tuple[int, int]:

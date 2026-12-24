@@ -17,8 +17,12 @@ from torch import nn
 
 from cleanjepa.models.video_vit import sincos_pos_embed_3d
 from cleanjepa.models.vit import TransformerBlock, sincos_pos_embed_2d
-from cleanjepa.primitives import execute_branch_transformer, gather_tokens
-from cleanjepa.relations import PredictionGraph, PredictionRelation, plan_execution
+from cleanjepa.primitives import (
+    execute_branch_transformer,
+    execute_ragged_branch_transformer,
+    gather_tokens,
+)
+from cleanjepa.relations import ExecutionPlan, PredictionGraph, PredictionRelation, plan_execution
 
 
 def _build_predictor_sincos_pos_embed(
@@ -239,7 +243,9 @@ class MaskedPredictor(nn.Module):
 
         All relations must share one `source` name and one `source_indices` tensor object matching
         `ctx_tokens`, with `condition=None`. Plans via `plan_execution` (grouped compatible `"full"`
-        2D relations attend jointly; `"isolated"` relations do not; 3D targets run as `K` branches).
+        2D relations attend jointly; `"isolated"` and `"causal"` relations stay independent; 3D
+        targets run as `K` branches; compatible 2D relations with unequal target lengths execute
+        without padding via `execute_ragged_branch_transformer`).
 
         Args:
             ctx_tokens: `(B, Mc, D)` encoder outputs at the visible context positions.
@@ -296,30 +302,78 @@ class MaskedPredictor(nn.Module):
         pos = self.pos_embed.expand(B, -1, -1)  # (B, N, D_p)
         ctx_emb = self.in_proj(ctx_tokens) + gather_tokens(pos, src_idx)  # (B, Mc, D_p)
         mask_token = self.mask_token[mask_group]  # (1, D_p)
-        outputs: dict[str, torch.Tensor] = {}
+        plans_3d: list[ExecutionPlan] = []
+        groups_2d: dict[tuple[object, ...], list[PredictionRelation]] = {}
         for plan in plan_execution(graph):
             first_tgt = plan.relations[0].target_indices
             assert first_tgt is not None
-            is_3d = first_tgt.ndim == 3
-            tgt_idx = (
-                first_tgt
-                if is_3d
-                else torch.stack([r.target_indices for r in plan.relations], dim=1)
-            )  # (B, K, Mb)
-            out = execute_branch_transformer(
+            if first_tgt.ndim == 3:
+                plans_3d.append(plan)
+            else:
+                first_rel = plan.relations[0]
+                if plan.visibility == "full":
+                    key: tuple[object, ...] = (
+                        plan.visibility,
+                        plan.context_reads_target,
+                        first_rel.group,
+                        first_rel.target,
+                        first_rel.stop_gradient_target,
+                        first_rel.stat_axes,
+                    )
+                else:
+                    key = (plan.visibility, plan.context_reads_target, first_rel.group)
+                groups_2d.setdefault(key, []).extend(plan.relations)
+
+        outputs: dict[str, torch.Tensor] = {}
+        for plan in plans_3d:
+            rel = plan.relations[0]
+            assert rel.target_indices is not None
+            outputs[rel.name] = execute_branch_transformer(
                 self.blocks,
                 ctx_emb,
-                mask_token + gather_tokens(pos, tgt_idx),
+                mask_token + gather_tokens(pos, rel.target_indices),
                 plan=plan,
                 backend=backend,
                 norm=self.norm,
                 out_proj=self.out_proj,
             )  # (B, K, Mb, D)
-            if is_3d:
-                outputs[plan.relations[0].name] = out
-            else:
-                for idx, rel in enumerate(plan.relations):
+
+        for rels in groups_2d.values():
+            first_rel = rels[0]
+            vis = first_rel.visibility
+            ctx_reads = bool(first_rel.context_reads_target)
+            lengths = [r.target_indices.size(1) for r in rels]  # type: ignore[union-attr]
+            if len(set(lengths)) == 1:
+                tgt_idx = torch.stack([r.target_indices for r in rels], dim=1)  # type: ignore[misc]
+                out = execute_branch_transformer(
+                    self.blocks,
+                    ctx_emb,
+                    mask_token + gather_tokens(pos, tgt_idx),
+                    visibility=vis,
+                    context_reads_target=ctx_reads,
+                    backend=backend,
+                    norm=self.norm,
+                    out_proj=self.out_proj,
+                )  # (B, K, Mb, D)
+                for idx, rel in enumerate(rels):
                     outputs[rel.name] = out[:, idx]
+            else:
+                branch_embs = [
+                    mask_token + gather_tokens(pos, r.target_indices)  # type: ignore[arg-type]
+                    for r in rels
+                ]
+                outs = execute_ragged_branch_transformer(
+                    self.blocks,
+                    ctx_emb,
+                    branch_embs,
+                    visibility=vis,
+                    context_reads_target=ctx_reads,
+                    backend=backend,
+                    norm=self.norm,
+                    out_proj=self.out_proj,
+                )
+                for rel, out_k in zip(rels, outs, strict=True):
+                    outputs[rel.name] = out_k
         return {rel.name: outputs[rel.name] for rel in rel_list}
 
     def forward(
@@ -499,14 +553,14 @@ class MaskedPredictor(nn.Module):
             )  # (B, K, Mb, D)
             return list(out.unbind(dim=1))
 
-        return [
-            self._predict_single(
-                ctx_emb,
-                pos,
-                blk,
-                mask_token,
-                context_reads_target=ctx_reads_tgt,
-                backend=backend,
-            )
-            for blk in block_list
-        ]
+        branch_embs = [mask_token + gather_tokens(pos, blk) for blk in block_list]
+        return execute_ragged_branch_transformer(
+            self.blocks,
+            ctx_emb,
+            branch_embs,
+            visibility="isolated",
+            context_reads_target=ctx_reads_tgt,
+            backend=backend,
+            norm=self.norm,
+            out_proj=self.out_proj,
+        )

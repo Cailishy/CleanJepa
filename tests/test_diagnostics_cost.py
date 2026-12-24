@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import math
+
 import pytest
 import torch
 from torch import nn
@@ -15,7 +18,13 @@ from cleanjepa import (
     latent_diagnostics,
     prediction_residuals,
 )
-from cleanjepa.cost import estimate_branch_attention_cost, estimate_plan_cost
+from cleanjepa.cost import (
+    BackendSelection,
+    estimate_branch_attention_cost,
+    estimate_plan_cost,
+    select_shared_prefix_backend,
+)
+from cleanjepa.evaluation import RepresentationReport, diagnose_training_step
 from cleanjepa.models.vit import TransformerBlock
 from cleanjepa.relations import plan_execution
 
@@ -414,3 +423,324 @@ def test_execute_branch_transformer_plan_validation_and_3d_targets(
         execute_branch_transformer(blocks, prefix[:, :2], branches, plan=plan_3d)
     with pytest.raises(ValueError, match="target_indices"):
         execute_branch_transformer(blocks, prefix, branches[:, :, :1], plan=plan_3d)
+
+
+def test_select_shared_prefix_backend_hand_computed_and_sweeps() -> None:
+    # Hand-computed small I-JEPA-like shape: B=8, C=196, M=16, K=4, D=384, H=6 (head_dim=64).
+    # packed = (196 + 64)^2 = 67600; split = 196^2 + 4*(196*16 + 16^2) = 51984;
+    # kv_expansion_bytes = 2 * 8 * 4 * 196 * 384 * 2 = 9633792.
+    sel = select_shared_prefix_backend(
+        8, 196, 16, 4, 384, 6, is_cuda=True, has_triton=True, grad_enabled=False
+    )
+    assert isinstance(sel, BackendSelection)
+    assert sel.backend == "packed"
+    assert sel.reason == "small_packed_zero_expansion"
+    assert sel.packed_attn_pairs == pytest.approx(67600.0)
+    assert sel.split_attn_pairs == pytest.approx(51984.0)
+    assert sel.packed_overhead_ratio == pytest.approx(67600.0 / 51984.0)
+    assert sel.kv_expansion_bytes == 9633792
+
+    # Sequence-length threshold boundary: C + K*M = 768 stays packed; 769 leaves packed.
+    at_limit = select_shared_prefix_backend(
+        2, 512, 64, 4, 256, 4, is_cuda=True, has_triton=True, grad_enabled=False
+    )
+    assert at_limit.packed_attn_pairs == pytest.approx(589824.0)
+    assert at_limit.split_attn_pairs == pytest.approx(409600.0)
+    assert at_limit.packed_overhead_ratio == pytest.approx(1.44)
+    assert at_limit.backend == "packed" and at_limit.reason == "small_packed_zero_expansion"
+
+    over_limit = select_shared_prefix_backend(
+        2, 513, 64, 4, 256, 4, is_cuda=True, has_triton=True, grad_enabled=False
+    )
+    assert over_limit.backend == "triton" and over_limit.reason == "large_seq_triton_zero_expansion"
+
+    # Sweep K (B=4, C=64, M=32, D=256, H=4 fixed): ratio and KV expansion grow monotonically.
+    k_results = [select_shared_prefix_backend(4, 64, 32, k, 256, 4) for k in (2, 4, 8, 16)]
+    assert [r.backend for r in k_results] == ["packed", "packed", "sdpa", "sdpa"]
+    assert all(
+        a.packed_overhead_ratio < b.packed_overhead_ratio
+        for a, b in zip(k_results[:-1], k_results[1:], strict=True)
+    )
+    assert all(
+        a.kv_expansion_bytes < b.kv_expansion_bytes
+        for a, b in zip(k_results[:-1], k_results[1:], strict=True)
+    )
+
+    # Sweep M (B=4, C=32, K=8, D=256, H=4 fixed): overhead ratio > 2.5 switches off packed even
+    # when C + K*M <= 768.
+    m_small = select_shared_prefix_backend(4, 32, 4, 8, 256, 4)
+    assert m_small.packed_attn_pairs == pytest.approx(4096.0)
+    assert m_small.split_attn_pairs == pytest.approx(2176.0)
+    assert m_small.backend == "packed" and m_small.reason == "small_packed_zero_expansion"
+
+    m_large = select_shared_prefix_backend(4, 32, 32, 8, 256, 4)
+    assert m_large.packed_attn_pairs == pytest.approx(82944.0)
+    assert m_large.split_attn_pairs == pytest.approx(17408.0)
+    assert m_large.packed_overhead_ratio == pytest.approx(82944.0 / 17408.0)
+    assert m_large.backend == "sdpa" and m_large.reason == "large_seq_split_sdpa"
+
+    # Sweep C (B=4, M=32, K=4, D=256, H=4 fixed): tiny C -> high ratio ("sdpa"), medium C ->
+    # "packed", large C -> seq > 768 ("sdpa").
+    c_tiny = select_shared_prefix_backend(4, 4, 32, 4, 256, 4)
+    c_mid = select_shared_prefix_backend(4, 128, 32, 4, 256, 4)
+    c_big = select_shared_prefix_backend(4, 700, 32, 4, 256, 4)
+    assert (c_tiny.backend, c_mid.backend, c_big.backend) == ("sdpa", "packed", "sdpa")
+
+    # Causal attention halves prefix/branch self-attention in split_pairs, raising overhead ratio
+    # and flipping C=100, M=40, K=4 from packed (2.086x) to split (2.793x).
+    non_causal = select_shared_prefix_backend(4, 100, 40, 4, 256, 4, causal=False)
+    causal_sel = select_shared_prefix_backend(4, 100, 40, 4, 256, 4, causal=True)
+    assert non_causal.split_attn_pairs == pytest.approx(32400.0)
+    assert causal_sel.split_attn_pairs == pytest.approx(24200.0)
+    assert non_causal.backend == "packed" and causal_sel.backend == "sdpa"
+
+
+def test_select_shared_prefix_backend_triton_budget_degenerate_and_validation() -> None:
+    # Large sequence (C + K*M = 1024 > 768): check Triton eligibility flags and head_dim support.
+    base = dict(batch_size=4, prefix_len=512, branch_len=128, num_branches=4, dim=512, num_heads=8)
+    for hd in (16, 32, 64, 128):
+        sel = select_shared_prefix_backend(
+            4, 512, 128, 4, hd * 4, 4, is_cuda=True, has_triton=True, grad_enabled=False
+        )
+        assert sel.backend == "triton" and sel.reason == "large_seq_triton_zero_expansion"
+
+    for bad_hd in (8, 48, 96, 256):
+        sel = select_shared_prefix_backend(
+            4, 512, 128, 4, bad_hd * 4, 4, is_cuda=True, has_triton=True, grad_enabled=False
+        )
+        assert sel.backend == "sdpa" and sel.reason == "large_seq_split_sdpa"
+
+    assert select_shared_prefix_backend(
+        **base, is_cuda=True, has_triton=True, grad_enabled=True, has_triton_backward=False
+    ).backend == "sdpa"
+    assert select_shared_prefix_backend(
+        **base, is_cuda=True, has_triton=True, grad_enabled=True, has_triton_backward=True
+    ).backend == "triton"
+    assert select_shared_prefix_backend(
+        **base, is_cuda=False, has_triton=True, grad_enabled=False
+    ).backend == "sdpa"
+    assert select_shared_prefix_backend(
+        **base, is_cuda=True, has_triton=False, grad_enabled=False
+    ).backend == "sdpa"
+
+    # Memory budget enforcement: kv_expansion_bytes = 2 * 4 * 4 * 512 * 512 * 2 = 16777216.
+    kv_bytes = 2 * 4 * 4 * 512 * 512 * 2
+    at_budget = select_shared_prefix_backend(
+        **base, is_cuda=True, has_triton=True, grad_enabled=True, memory_budget_bytes=kv_bytes
+    )
+    assert at_budget.kv_expansion_bytes == kv_bytes
+    assert at_budget.backend == "sdpa" and at_budget.reason == "large_seq_split_sdpa"
+
+    over_budget_packed = select_shared_prefix_backend(
+        **base, is_cuda=True, has_triton=True, grad_enabled=True, memory_budget_bytes=kv_bytes - 1
+    )
+    assert over_budget_packed.backend == "packed"
+    assert over_budget_packed.reason == "memory_budget_packed"
+
+    over_budget_triton = select_shared_prefix_backend(
+        **base,
+        is_cuda=True,
+        has_triton=True,
+        grad_enabled=True,
+        has_triton_backward=True,
+        memory_budget_bytes=kv_bytes - 1,
+    )
+    assert over_budget_triton.backend == "triton"
+    assert over_budget_triton.reason == "memory_budget_triton"
+
+    # Degenerate shapes always fall back to "sdpa" with reason "degenerate_shape".
+    for shape in (
+        (0, 32, 16, 4, 64, 4),
+        (4, 0, 16, 4, 64, 4),
+        (4, 32, 0, 4, 64, 4),
+        (4, 32, 16, 0, 64, 4),
+        (4, 32, 16, 1, 64, 4),
+        (0, 0, 0, 0, 64, 4),
+    ):
+        deg = select_shared_prefix_backend(
+            *shape, is_cuda=True, has_triton=True, grad_enabled=False, memory_budget_bytes=1
+        )
+        assert deg.backend == "sdpa" and deg.reason == "degenerate_shape"
+
+    # Boundary validation errors name the offending field.
+    for args, kwargs, match in (
+        ((-1, 4, 4, 2, 16, 2), {}, "batch_size"),
+        ((2, -1, 4, 2, 16, 2), {}, "prefix_len"),
+        ((2, 4, -1, 2, 16, 2), {}, "branch_len"),
+        ((2, 4, 4, -1, 16, 2), {}, "num_branches"),
+        ((2, 4, 4, 2, 0, 2), {}, "dim"),
+        ((2, 4, 4, 2, 16, 0), {}, "num_heads"),
+        ((2, 4, 4, 2, 18, 4), {}, "divisible"),
+        ((2, 4, 4, 2, 16, 2), {"bytes_per_elem": 0}, "bytes_per_elem"),
+        ((2, 4, 4, 2, 16, 2), {"memory_budget_bytes": 0}, "memory_budget_bytes"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            select_shared_prefix_backend(*args, **kwargs)
+
+
+def test_diagnose_training_step_collapse_controls_and_healthy_report() -> None:
+    torch.manual_seed(0)
+
+    # 1. Constant-target collapse: tiny raw MSE, NaN NMSE/R2, explicit "constant_target" warning.
+    healthy_emb = torch.randn(128, 16)
+    const_target = torch.full((32, 3, 16), 2.5)
+    const_pred = const_target + 1e-6 * torch.randn_like(const_target)
+    const_rep = diagnose_training_step(healthy_emb, pred=const_pred, target=const_target)
+    assert isinstance(const_rep, RepresentationReport)
+    assert const_rep.pred_mse is not None and const_rep.pred_mse < 1e-10
+    assert const_rep.target_var == pytest.approx(0.0, abs=1e-12)
+    assert const_rep.nmse is not None and math.isnan(const_rep.nmse)
+    assert const_rep.r2 is not None and math.isnan(const_rep.r2)
+    assert "constant_target" in const_rep.warnings
+    assert "high_nmse" not in const_rep.warnings
+    assert "low_rank" not in const_rep.warnings
+    assert "low_variance" not in const_rep.warnings
+
+    # 2. Constant embeddings trigger both "low_rank" and "low_variance".
+    zero_var_rep = diagnose_training_step(torch.full((32, 8), 3.0))
+    assert zero_var_rep.emb_std == pytest.approx(0.0, abs=1e-12)
+    assert zero_var_rep.effective_rank == pytest.approx(1.0, abs=1e-5)
+    assert "low_rank" in zero_var_rep.warnings and "low_variance" in zero_var_rep.warnings
+
+    # 3. Rank-1 collapse with unit per-dim std: std looks healthy, low_rank & isotropy catch it.
+    rank1_emb = torch.randn(128, 1) @ torch.ones(1, 8)
+    rank1_rep = diagnose_training_step(rank1_emb)
+    assert rank1_rep.emb_std > 0.5 and rank1_rep.emb_min_std > 0.5
+    assert rank1_rep.effective_rank == pytest.approx(1.0, abs=1e-4)
+    assert rank1_rep.top1_energy == pytest.approx(1.0, abs=1e-5)
+    assert rank1_rep.isotropy < 1e-5
+    assert rank1_rep.warnings == ("low_rank",)
+
+    # 4. Vanishing gradient and high-NMSE (mean predictor) warnings.
+    frozen = nn.Linear(4, 4, bias=False)
+    frozen.weight.grad = torch.zeros_like(frozen.weight)
+    var_target = torch.randn(32, 3, 16)
+    mean_pred = var_target.mean(dim=0, keepdim=True).expand_as(var_target)
+    bad_rep = diagnose_training_step(
+        healthy_emb, pred=mean_pred, target=var_target, modules={"frozen": frozen}
+    )
+    assert bad_rep.nmse == pytest.approx(1.0, abs=1e-5)
+    assert bad_rep.r2 == pytest.approx(0.0, abs=1e-5)
+    assert "vanishing_grad" in bad_rep.warnings and "high_nmse" in bad_rep.warnings
+
+    # 5. Healthy control with grads, profiler, empty profiler, and JSON-serializable to_dict().
+    lin = nn.Linear(2, 2, bias=False)
+    lin.weight.grad = torch.tensor([[3.0, 0.0], [0.0, 4.0]])
+    profiler = StepProfiler("cpu")
+    with profiler.stage("fast"):
+        _ = torch.zeros(16)
+    with profiler.stage("heavy"):
+        x = torch.randn(64, 64)
+        for _ in range(40):
+            x = x @ x.T * 0.01
+
+    good_pred = var_target + 0.05 * torch.randn_like(var_target)
+    healthy = diagnose_training_step(
+        healthy_emb,
+        pred=good_pred,
+        target=var_target,
+        modules={"enc": lin},
+        profiler=profiler,
+    )
+    assert healthy.warnings == ()
+    assert healthy.effective_rank > 10.0
+    assert healthy.emb_std > 0.5 and healthy.isotropy > 0.2
+    assert healthy.nmse is not None and healthy.nmse < 0.05
+    assert healthy.r2 is not None and healthy.r2 > 0.95
+    assert healthy.grad_norms == {"enc": pytest.approx(5.0), "total": pytest.approx(5.0)}
+    assert healthy.limiting_stage == "heavy"
+    assert healthy.stage_ms is not None and set(healthy.stage_ms) == {"fast", "heavy"}
+    assert healthy.peak_mib == {"fast": None, "heavy": None}
+
+    as_dict = healthy.to_dict()
+    encoded = json.dumps(as_dict)
+    decoded = json.loads(encoded)
+    assert decoded["limiting_stage"] == "heavy"
+    assert decoded["warnings"] == []
+    assert decoded["grad_norms"]["total"] == pytest.approx(5.0)
+    # Mutating to_dict() output must not mutate the frozen report.
+    as_dict["grad_norms"]["total"] = -1.0  # type: ignore[index]
+    assert healthy.grad_norms["total"] == pytest.approx(5.0)
+
+    # Empty profiler leaves timing fields None instead of raising.
+    empty_prof_rep = diagnose_training_step(healthy_emb, profiler=StepProfiler("cpu"))
+    assert empty_prof_rep.stage_ms is None
+    assert empty_prof_rep.peak_mib is None
+    assert empty_prof_rep.limiting_stage is None
+
+    # Validation: pred and target must be paired, and thresholds must be non-negative.
+    with pytest.raises(ValueError, match="pred and target"):
+        diagnose_training_step(healthy_emb, pred=good_pred)
+    with pytest.raises(ValueError, match="pred and target"):
+        diagnose_training_step(healthy_emb, target=var_target)
+    with pytest.raises(ValueError, match="rank_collapse_threshold"):
+        diagnose_training_step(healthy_emb, rank_collapse_threshold=-1.0)
+    with pytest.raises(ValueError, match="var_collapse_threshold"):
+        diagnose_training_step(healthy_emb, var_collapse_threshold=-1e-4)
+    with pytest.raises(ValueError, match="grad_vanish_threshold"):
+        diagnose_training_step(healthy_emb, grad_vanish_threshold=-1e-7)
+
+
+def test_diagnose_training_step_zero_side_effects() -> None:
+    def _run_loop(run_diagnostics: bool) -> tuple[
+        list[torch.Tensor],
+        list[torch.Tensor],
+        list[torch.Tensor],
+        list[bool],
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        torch.manual_seed(1234)
+        model = nn.Sequential(
+            nn.Linear(8, 16),
+            nn.BatchNorm1d(16),
+            nn.ReLU(),
+            nn.Dropout(0.1),
+            nn.Linear(16, 8),
+        )
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
+        gen = torch.Generator().manual_seed(99)
+        batches = [
+            (torch.randn(16, 8, generator=gen), torch.randn(16, 8, generator=gen))
+            for _ in range(4)
+        ]
+
+        last_grads: list[torch.Tensor] = []
+        for x, y in batches[:3]:
+            opt.zero_grad(set_to_none=True)
+            profiler = StepProfiler("cpu")
+            with profiler.stage("forward"):
+                out = model(x)
+            loss = (out - y).square().mean()
+            loss.backward()
+            if run_diagnostics:
+                rep = diagnose_training_step(
+                    out,
+                    pred=out.reshape(16, 2, 4),
+                    target=y.reshape(16, 2, 4),
+                    modules={"model": model},
+                    profiler=profiler,
+                )
+                assert rep.limiting_stage == "forward"
+            last_grads = [
+                p.grad.detach().clone() for p in model.parameters() if p.grad is not None
+            ]
+            opt.step()
+
+        rng_state = torch.get_rng_state().clone()
+        next_x, next_y = batches[3]
+        next_loss = (model(next_x) - next_y).square().mean().detach().clone()
+        params = [p.detach().clone() for p in model.parameters()]
+        buffers = [b.detach().clone() for b in model.buffers()]
+        modes = [m.training for m in model.modules()]
+        return params, buffers, last_grads, modes, rng_state, next_loss
+
+    params_a, buffers_a, grads_a, modes_a, rng_a, loss_a = _run_loop(False)
+    params_b, buffers_b, grads_b, modes_b, rng_b, loss_b = _run_loop(True)
+
+    assert modes_a == modes_b
+    assert all(torch.equal(a, b) for a, b in zip(params_a, params_b, strict=True))
+    assert all(torch.equal(a, b) for a, b in zip(buffers_a, buffers_b, strict=True))
+    assert all(torch.equal(a, b) for a, b in zip(grads_a, grads_b, strict=True))
+    assert torch.equal(rng_a, rng_b)
+    assert torch.equal(loss_a, loss_b)

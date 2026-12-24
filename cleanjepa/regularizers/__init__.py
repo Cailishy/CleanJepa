@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from cleanjepa.regularizers.dino import DINOLoss
 from cleanjepa.regularizers.dsreg import DSReg
 from cleanjepa.regularizers.ema import EMAEncoder
 from cleanjepa.regularizers.rdmreg import RDMReg
@@ -16,6 +17,7 @@ from cleanjepa.regularizers.vicreg import VICReg
 from cleanjepa.regularizers.visreg import VISReg
 
 __all__ = [
+    "DINOLoss",
     "DSReg",
     "EMAEncoder",
     "OBJECTIVES",

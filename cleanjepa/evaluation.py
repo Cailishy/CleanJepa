@@ -2,6 +2,8 @@
 
 - `latent_diagnostics` / `effective_rank`: representation health during training. Low std or low
   effective rank signals collapse; a vanishing temporal delta signals slow-feature collapse.
+- `diagnose_training_step` / `RepresentationReport`: side-effect-free training-step snapshot
+  combining representation geometry, prediction residuals, gradient norms, and stage timing.
 - `rollout_mse`: open-loop autoregressive latent rollout error per step.
 
 Planning success, in the runtime environments of `cleanjepa.worlds`, is measured by the `eval_*`
@@ -10,7 +12,10 @@ recipes.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -117,19 +122,22 @@ def latent_geometry(emb: torch.Tensor, eps: float = 1e-12) -> dict[str, torch.Te
     energy = _spectral_energy(flat)
     total = energy.sum()
     if total <= eps:
+        eff_rank = energy.new_tensor(1.0)
         top1 = top10 = torch.zeros((), device=flat.device, dtype=torch.float32)
         isotropy = torch.zeros((), device=flat.device, dtype=torch.float32)
     else:
         share = energy / total
+        p = share.clamp_min(eps)
+        eff_rank = (-(p * p.log()).sum()).exp()
         top1 = share[0]
         top10 = share[:10].sum()
         spectrum = energy / max(flat.size(0) - 1, 1)
         isotropy = spectrum.min() / spectrum.max().clamp_min(eps)
-    diag = latent_diagnostics(emb)
+    std = flat.var(dim=0, unbiased=False).clamp_min(0.0).sqrt()
     return {
-        "effective_rank": diag["eff_rank"],
-        "emb_std": diag["emb_std"],
-        "emb_min_std": diag["emb_min_std"],
+        "effective_rank": eff_rank,
+        "emb_std": std.mean(),
+        "emb_min_std": std.min(),
         "top1_energy": top1,
         "top10_energy": top10,
         "isotropy": isotropy,
@@ -325,3 +333,155 @@ def gradient_norms(modules: Mapping[str, nn.Module]) -> dict[str, float]:
     total_sq = sum(float(g.square().sum().item()) for g in all_seen.values())
     out["total"] = total_sq**0.5
     return out
+
+
+@dataclass(frozen=True)
+class RepresentationReport:
+    """Side-effect-free training-step snapshot of representation health, residuals, and cost."""
+
+    effective_rank: float
+    emb_std: float
+    emb_min_std: float
+    top1_energy: float
+    top10_energy: float
+    isotropy: float
+    pred_mse: float | None = None
+    target_var: float | None = None
+    nmse: float | None = None
+    r2: float | None = None
+    grad_norms: dict[str, float] | None = None
+    stage_ms: dict[str, float] | None = None
+    peak_mib: dict[str, float | None] | None = None
+    limiting_stage: str | None = None
+    warnings: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-serializable dictionary summary of the report."""
+        return {
+            "effective_rank": self.effective_rank,
+            "emb_std": self.emb_std,
+            "emb_min_std": self.emb_min_std,
+            "top1_energy": self.top1_energy,
+            "top10_energy": self.top10_energy,
+            "isotropy": self.isotropy,
+            "pred_mse": self.pred_mse,
+            "target_var": self.target_var,
+            "nmse": self.nmse,
+            "r2": self.r2,
+            "grad_norms": dict(self.grad_norms) if self.grad_norms is not None else None,
+            "stage_ms": dict(self.stage_ms) if self.stage_ms is not None else None,
+            "peak_mib": dict(self.peak_mib) if self.peak_mib is not None else None,
+            "limiting_stage": self.limiting_stage,
+            "warnings": list(self.warnings),
+        }
+
+
+@torch.no_grad()
+def diagnose_training_step(
+    embeddings: torch.Tensor,
+    *,
+    pred: torch.Tensor | None = None,
+    target: torch.Tensor | None = None,
+    group_dim: int = 1,
+    modules: Mapping[str, nn.Module] | None = None,
+    profiler: Any | None = None,
+    rank_collapse_threshold: float = 2.0,
+    var_collapse_threshold: float = 1e-4,
+    grad_vanish_threshold: float = 1e-7,
+) -> RepresentationReport:
+    """Diagnose representation geometry, prediction residuals, gradients, and stage timings.
+
+    Runs strictly under `torch.no_grad()` without touching RNG state or mutating module
+    parameters, buffers, gradients, or training mode.
+
+    Args:
+        embeddings: Latent embeddings of shape `(B, D)`, `(B, T, D)`, or `(B, T, N, D)`.
+        pred: Optional predicted representations `(B, G, ..., D)`. Must be paired with `target`.
+        target: Optional target representations matching `pred`. Must be paired with `pred`.
+        group_dim: Axis indexing target groups for `prediction_residuals` (default `1`).
+        modules: Optional mapping of component names to `nn.Module` for `gradient_norms`.
+        profiler: Optional `StepProfiler`-compatible object exposing `summary()` and
+            `limiting_stage()`.
+        rank_collapse_threshold: Emit `"low_rank"` when `effective_rank` falls below this value.
+        var_collapse_threshold: Emit `"low_variance"` when `emb_std` falls below this value, and
+            `"constant_target"` when `target_var` is at or below this value.
+        grad_vanish_threshold: Emit `"vanishing_grad"` when total gradient norm falls below this.
+
+    Returns:
+        `RepresentationReport` populated with scalar metrics, optional residual/gradient/profiler
+        summaries, and explicit diagnostic warning tags.
+    """
+    if (pred is None) != (target is None):
+        raise ValueError("pred and target must both be provided or both be None.")
+    if rank_collapse_threshold < 0:
+        raise ValueError(f"rank_collapse_threshold must be >= 0, got {rank_collapse_threshold}.")
+    if var_collapse_threshold < 0:
+        raise ValueError(f"var_collapse_threshold must be >= 0, got {var_collapse_threshold}.")
+    if grad_vanish_threshold < 0:
+        raise ValueError(f"grad_vanish_threshold must be >= 0, got {grad_vanish_threshold}.")
+
+    geom = latent_geometry(embeddings)
+    eff_rank = float(geom["effective_rank"].item())
+    emb_std = float(geom["emb_std"].item())
+    emb_min_std = float(geom["emb_min_std"].item())
+    top1_energy = float(geom["top1_energy"].item())
+    top10_energy = float(geom["top10_energy"].item())
+    isotropy = float(geom["isotropy"].item())
+
+    pred_mse: float | None = None
+    target_var: float | None = None
+    nmse: float | None = None
+    r2: float | None = None
+    if pred is not None and target is not None:
+        res = prediction_residuals(pred, target, group_dim=group_dim)
+        pred_mse = float(res["mse_mean"].item())
+        target_var = float(res["target_var_mean"].item())
+        nmse = float(res["nmse_mean"].item())
+        r2 = float(res["r2_mean"].item())
+
+    grads = gradient_norms(modules) if modules is not None else None
+
+    stage_ms: dict[str, float] | None = None
+    peak_mib: dict[str, float | None] | None = None
+    limiting_stage: str | None = None
+    if profiler is not None:
+        prof_summary = profiler.summary()
+        if prof_summary:
+            stage_ms = {name: float(stat.total_ms) for name, stat in prof_summary.items()}
+            peak_mib = {
+                name: None if stat.peak_mib is None else float(stat.peak_mib)
+                for name, stat in prof_summary.items()
+            }
+            limiting_stage = str(profiler.limiting_stage())
+
+    warnings: list[str] = []
+    if eff_rank < rank_collapse_threshold:
+        warnings.append("low_rank")
+    if emb_std < var_collapse_threshold:
+        warnings.append("low_variance")
+    if target_var is not None and (
+        target_var <= var_collapse_threshold or (nmse is not None and math.isnan(nmse))
+    ):
+        warnings.append("constant_target")
+    if grads is not None and grads.get("total", 0.0) < grad_vanish_threshold:
+        warnings.append("vanishing_grad")
+    if nmse is not None and not math.isnan(nmse) and nmse >= 1.0:
+        warnings.append("high_nmse")
+
+    return RepresentationReport(
+        effective_rank=eff_rank,
+        emb_std=emb_std,
+        emb_min_std=emb_min_std,
+        top1_energy=top1_energy,
+        top10_energy=top10_energy,
+        isotropy=isotropy,
+        pred_mse=pred_mse,
+        target_var=target_var,
+        nmse=nmse,
+        r2=r2,
+        grad_norms=grads,
+        stage_ms=stage_ms,
+        peak_mib=peak_mib,
+        limiting_stage=limiting_stage,
+        warnings=tuple(warnings),
+    )

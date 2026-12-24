@@ -48,12 +48,14 @@ from cleanjepa.configs import (
 # Cost analysis (CleanJepa 2.0)
 from cleanjepa.cost import (
     VALID_COST_STRATEGIES,
+    BackendSelection,
     StageSummary,
     StepProfiler,
     TransformerCost,
     estimate_branch_attention_cost,
     estimate_plan_cost,
     estimate_transformer_cost,
+    select_shared_prefix_backend,
 )
 
 # Data
@@ -104,6 +106,8 @@ from cleanjepa.distributed import all_gather_with_grad, cleanup_distributed, ini
 
 # Evaluation
 from cleanjepa.evaluation import (
+    RepresentationReport,
+    diagnose_training_step,
     effective_rank,
     gradient_norms,
     latent_diagnostics,
@@ -214,6 +218,7 @@ from cleanjepa.primitives import (
     VALID_ATTENTION_BACKENDS,
     encode_once_and_gather,
     execute_branch_transformer,
+    execute_ragged_branch_transformer,
     gather_tokens,
     reduce_stat_axes,
     resolve_target,
@@ -241,6 +246,7 @@ from cleanjepa.provenance import file_fingerprint, run_metadata
 # Regularizers
 from cleanjepa.regularizers import (
     SADL,
+    DINOLoss,
     DSReg,
     EMAEncoder,
     RDMReg,
@@ -261,7 +267,9 @@ from cleanjepa.relations import (
     ExecutionPlan,
     PredictionGraph,
     PredictionRelation,
+    ReusePlan,
     VisibilityCheck,
+    analyze_reuse,
     check_step_equivalence,
     check_visibility,
     plan_execution,
@@ -297,6 +305,7 @@ from cleanjepa.worlds import Grid9World
 if TYPE_CHECKING:
     from cleanjepa.systems import (
         HAS_TRITON,
+        HAS_TRITON_BACKWARD,
         fused_apply_rope,
         fused_apply_rope_qk,
         fused_branch_prefix_attention,
@@ -341,12 +350,14 @@ __all__ = [
     "to_dict",
     # Cost analysis (CleanJepa 2.0)
     "VALID_COST_STRATEGIES",
+    "BackendSelection",
     "StageSummary",
     "StepProfiler",
     "TransformerCost",
     "estimate_branch_attention_cost",
     "estimate_plan_cost",
     "estimate_transformer_cost",
+    "select_shared_prefix_backend",
     # Data
     "FrozenFeatureDataset",
     "HDF5TrajectoryDataset",
@@ -387,6 +398,8 @@ __all__ = [
     "cleanup_distributed",
     "init_distributed",
     # Evaluation
+    "RepresentationReport",
+    "diagnose_training_step",
     "effective_rank",
     "gradient_norms",
     "latent_diagnostics",
@@ -477,6 +490,7 @@ __all__ = [
     "VALID_ATTENTION_BACKENDS",
     "encode_once_and_gather",
     "execute_branch_transformer",
+    "execute_ragged_branch_transformer",
     "gather_tokens",
     "reduce_stat_axes",
     "resolve_target",
@@ -503,12 +517,15 @@ __all__ = [
     "ExecutionPlan",
     "PredictionGraph",
     "PredictionRelation",
+    "ReusePlan",
     "VisibilityCheck",
+    "analyze_reuse",
     "check_step_equivalence",
     "check_visibility",
     "plan_execution",
     "visibility_attention_mask",
     # Regularizers
+    "DINOLoss",
     "DSReg",
     "EMAEncoder",
     "RDMReg",
@@ -534,6 +551,7 @@ __all__ = [
     # Systems scaling & kernels
     "FP8_RECIPES",
     "HAS_TRITON",
+    "HAS_TRITON_BACKWARD",
     "apply_activation_checkpointing",
     "apply_fp8",
     "apply_fsdp2",

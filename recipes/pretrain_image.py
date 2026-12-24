@@ -1,4 +1,4 @@
-"""Unified Image JEPA pretraining recipe (I-JEPA, LeJEPA / SIGReg, LpJEPA / RDMReg, VICReg).
+"""Unified Image JEPA pretraining recipe (I-JEPA, LeJEPA / SIGReg, LpJEPA / RDMReg, VICReg, DINO).
 
 Composes orthogonal CleanJepa primitives from registries (`build_encoder`, `build_predictor`,
 `build_masker`, `build_objective`, `build_image_dataset`) using typed `TrainConfig` YAML presets and
@@ -19,6 +19,13 @@ dotted CLI overrides (`parse_config_cli`), around a flat, explicit PyTorch train
      minimizes MSE from every view embedding to the mean of the global views with NO EMA encoder
      and NO stop-gradient, and prevents collapse via `SIGReg`, `RDMReg`, `VICReg`, `VISReg`, or
      `SVReg`.
+
+  3. **Multi-view self-distillation** (`masking.name=multiview`, `objective.name=dino`):
+     DINO (Caron et al., 2021). Expresses cross-view distillation via a `PredictionRelation` with
+     `stop_gradient_target=True` and `encode_once_and_gather`: the online student encodes all global
+     and local views once with gradients, the EMA teacher encoder + projector encode only the global
+     views once under `torch.no_grad()`, `DINOLoss` computes centered/sharpened cross-view
+     cross-entropy in FP32, and both EMA teacher networks update with a linear momentum schedule.
 
 Differences from the official code:
   - **I-JEPA** (`facebookresearch/ijepa`):
@@ -42,6 +49,12 @@ Differences from the official code:
       `(1 - lambda) * pred_loss + lambda * reg_loss`, equivalent up to a constant `(1 - lambda)`
       scale factor when `weight = lambda / (1 - lambda)`).
     * Regularizer statistics are computed on the local batch (single-process loop).
+  - **DINO** (`facebookresearch/dino`, Caron et al., 2021):
+    * Uses CleanJepa's 2-layer `MLPProjector` (`Linear -> BatchNorm1d -> GELU -> Linear`) rather
+      than DINO's 3-layer weight-normalized projection head, and keeps a constant `teacher_temp`
+      without a teacher-temperature warmup schedule.
+    * Uses on-device `MultiViewGenerator` crops at uniform `img_size` and a linear EMA momentum
+      schedule (`linear_ema_momentum`) for both encoder and projector targets.
 
 Examples:
   # I-JEPA ViT-B/16 on an ImageFolder dataset
@@ -52,6 +65,9 @@ Examples:
 
   # Rectified LpJEPA ViT-S/16 (RDMReg, no EMA) on an ImageFolder dataset
   python recipes/pretrain_image.py --config configs/rdmreg_vit_s.yaml --data.path /path/to/imagenet
+
+  # DINO ViT-S/16 (multi-view self-distillation with EMA teacher + centering)
+  python recipes/pretrain_image.py --config configs/dino_vit_s.yaml --data.path /path/to/imagenet
 
   # Fast CPU smoke run on built-in synthetic images
   python recipes/pretrain_image.py --config configs/lejepa_vit_s.yaml \\
@@ -90,7 +106,9 @@ from cleanjepa import (
     build_objective,
     build_predictor,
     cleanup_distributed,
+    diagnose_training_step,
     enable_fast_math,
+    encode_once_and_gather,
     eval_mode,
     gather_tokens,
     gpu_normalize_pixels,
@@ -186,6 +204,10 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
         )
 
     if cfg.masking.name == "multiblock_2d":
+        if cfg.objective.name == "dino":
+            raise ValueError(
+                "objective.name='dino' requires masking.name='multiview', got 'multiblock_2d'."
+            )
         num_patches: int | None = None
         if cfg.encoder.name == "vit":
             cfg.encoder.extra.setdefault("use_cls_token", False)
@@ -223,6 +245,21 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
                 "objective.name='rdmreg' requires objective.extra.use_projector=true to produce "
                 "non-negative embeddings via rep_relu."
             )
+        if cfg.objective.name == "dino":
+            if not use_projector:
+                raise ValueError(
+                    "objective.name='dino' requires objective.extra.use_projector=true."
+                )
+            total_views = cfg.masking.num_global_views + cfg.masking.num_local_views
+            if cfg.masking.num_global_views < 1 or total_views < 2:
+                raise ValueError(
+                    "objective.name='dino' requires num_global_views >= 1 and at least 2 total "
+                    f"views, got num_global_views={cfg.masking.num_global_views}, "
+                    f"num_local_views={cfg.masking.num_local_views}."
+                )
+            cfg.objective.extra.setdefault("teacher_temp", 0.04)
+            cfg.objective.extra.setdefault("student_temp", 0.1)
+            cfg.objective.extra.setdefault("center_momentum", 0.9)
         default_proj_dim = cfg.predictor.pred_dim or cfg.encoder.embed_dim
         proj_dim = int(cfg.objective.extra.get("proj_dim", default_proj_dim))
         proj_hidden = int(cfg.objective.extra.get("proj_hidden_dim", cfg.predictor.mlp_dim))
@@ -429,6 +466,85 @@ def multiview_forward_loss(
     return loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats
 
 
+def dino_forward_loss(
+    raw_images: torch.Tensor,
+    enc_run: nn.Module,
+    proj_run: nn.Module,
+    ema: EMAEncoder,
+    ema_projector: EMAEncoder,
+    objective: nn.Module,
+    masker: Any,
+    mask_gen: torch.Generator,
+    img_size: int,
+    use_cls: bool,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+    *,
+    update_center: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, float]]:
+    """Run one DINO multi-view self-distillation forward step via `PredictionRelation`.
+
+    Uses `encode_once_and_gather` to encode all student views (`V_g + V_l`) once with autograd and
+    only the `V_g` global teacher views once under `torch.no_grad()` (derived from
+    `rel.stop_gradient_target=True`).
+
+    Returns:
+        `(loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats)` where `diag_emb` has shape
+        `(B, D_enc)` (student first global view encoder features) for `latent_diagnostics`.
+    """
+    global_views, local_views = masker(raw_images, generator=mask_gen)
+    rel = PredictionRelation(
+        name="cross_view_dino",
+        source="student_views",
+        target="teacher_global_views",
+        visibility="isolated",
+        stop_gradient_target=True,
+        stat_axes=(0,),
+    )
+    student_feats_holder: list[torch.Tensor] = []
+
+    def _encode_student(views: tuple[list[torch.Tensor], list[torch.Tensor]]) -> torch.Tensor:
+        g_views, l_views = views
+        feats_views, z_views = encode_multiview(
+            enc_run, proj_run, g_views, l_views, img_size=img_size, use_cls=use_cls
+        )
+        student_feats_holder.append(feats_views.detach())
+        return z_views
+
+    def _encode_teacher(g_views: list[torch.Tensor]) -> torch.Tensor:
+        _, z_views = encode_multiview(
+            ema, ema_projector, g_views, [], img_size=img_size, use_cls=use_cls
+        )
+        return z_views
+
+    with autocast_context(device, amp_dtype, enabled=use_amp):
+        encoded = encode_once_and_gather(
+            node_encoders={
+                rel.source: _encode_student,
+                rel.target: _encode_teacher,
+            },
+            node_inputs={
+                rel.source: (global_views, local_views),
+                rel.target: global_views,
+            },
+            relations=(rel,),
+        )
+
+    student_z, teacher_z = encoded[rel.name]
+    loss, extra_stats = objective(student_z, teacher_z, update_center=update_center)
+    pred_loss = loss
+    reg_loss = torch.zeros((), device=device, dtype=torch.float32)
+
+    student_z_fp32 = student_z.detach().float()
+    teacher_mean = teacher_z.detach().float().mean(dim=1, keepdim=True)
+    cos_sim = F.cosine_similarity(
+        student_z_fp32, teacher_mean.expand_as(student_z_fp32), dim=-1
+    ).mean()
+    diag_emb = student_feats_holder[0][:, 0].float()  # (B, D_enc)
+    return loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats
+
+
 @torch.no_grad()
 def validate(
     cfg: TrainConfig,
@@ -442,6 +558,7 @@ def validate(
     device: torch.device,
     amp_dtype: torch.dtype,
     use_amp: bool,
+    ema_projector: EMAEncoder | None = None,
 ) -> dict[str, float]:
     """Evaluate held-out validation loss and representation health without altering training RNG."""
     # Preserve RNG states so validation calls (including SIGReg/RDMReg random projections) never
@@ -452,10 +569,13 @@ def validate(
     val_mask_gen = torch.Generator().manual_seed(0)
 
     is_masked = cfg.masking.name == "multiblock_2d"
+    is_dino = (not is_masked) and (cfg.objective.name == "dino")
     independent_targets = bool(cfg.predictor.extra.get("independent_targets", False))
     use_cls = bool(getattr(encoder, "use_cls_token", True))
 
-    modules_to_eval = [m for m in (encoder, predictor, projector, ema) if m is not None]
+    modules_to_eval = [
+        m for m in (encoder, predictor, projector, ema, ema_projector) if m is not None
+    ]
     total_samples = 0
     sum_loss = 0.0
     sum_pred = 0.0
@@ -504,6 +624,24 @@ def validate(
                     elif fallback_nmse is None:
                         fallback_nmse = batch_extra["nmse"]
                         fallback_r2 = batch_extra["r2"]
+                elif is_dino:
+                    assert projector is not None and ema is not None and ema_projector is not None
+                    loss, pred_loss, reg_loss, cos_sim, diag_emb, _ = dino_forward_loss(
+                        raw_images=images,
+                        enc_run=encoder,
+                        proj_run=projector,
+                        ema=ema,
+                        ema_projector=ema_projector,
+                        objective=objective,
+                        masker=masker,
+                        mask_gen=val_mask_gen,
+                        img_size=cfg.encoder.img_size,
+                        use_cls=use_cls,
+                        device=device,
+                        amp_dtype=amp_dtype,
+                        use_amp=use_amp,
+                        update_center=False,
+                    )
                 else:
                     assert projector is not None
                     loss, pred_loss, reg_loss, cos_sim, diag_emb, _ = multiview_forward_loss(
@@ -534,14 +672,16 @@ def validate(
     if total_samples == 0:
         return {}
     all_diag = torch.cat(diag_batches, dim=0)
-    diag = latent_diagnostics(all_diag)
+    report = diagnose_training_step(all_diag)
     metrics: dict[str, float] = {
         "val_loss": sum_loss / total_samples,
         "val_pred_loss": sum_pred / total_samples,
         "val_reg_loss": sum_reg / total_samples,
         "val_cos_sim": sum_cos / total_samples,
-        "val_eff_rank": float(diag["eff_rank"].item()),
-        "val_emb_std": float(diag["emb_std"].item()),
+        "val_eff_rank": report.effective_rank,
+        "val_emb_std": report.emb_std,
+        "val_isotropy": report.isotropy,
+        "val_top1_energy": report.top1_energy,
     }
     if is_masked:
         if residual_samples > 0:
@@ -641,7 +781,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         # Build orthogonal components from registries.
         raw_encoder = build_encoder(cfg.encoder).to(device)
         is_masked = cfg.masking.name == "multiblock_2d"
+        is_dino = (not is_masked) and (cfg.objective.name == "dino")
         use_cls = bool(getattr(raw_encoder, "use_cls_token", True))
+        ema_projector: EMAEncoder | None = None
         if is_masked:
             grid_size = getattr(
                 raw_encoder, "grid_size", cfg.encoder.img_size // cfg.encoder.patch_size
@@ -654,8 +796,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         else:
             masker = build_masker(cfg.masking, global_size=cfg.encoder.img_size)
             raw_predictor = None
-            ema = None
-            objective = build_objective(cfg.objective).to(device)
             use_projector = bool(cfg.objective.extra.get("use_projector", True))
             if use_projector:
                 proj_dim = int(cfg.objective.extra["proj_dim"])
@@ -668,6 +808,19 @@ def main(argv: Sequence[str] | None = None) -> None:
                 ).to(device)
             else:
                 raw_projector = nn.Identity().to(device)
+            if is_dino:
+                ema = EMAEncoder(raw_encoder).to(device)
+                ema_projector = EMAEncoder(raw_projector).to(device)
+                objective = build_objective(
+                    {
+                        **cfg.objective.extra,
+                        "objective": cfg.objective.name,
+                        "out_dim": int(cfg.objective.extra["proj_dim"]),
+                    }
+                ).to(device)
+            else:
+                ema = None
+                objective = build_objective(cfg.objective).to(device)
 
         total_steps = cfg.epochs * steps_per_epoch
         mask_gen = torch.Generator().manual_seed(cfg.system.seed + 1)
@@ -700,6 +853,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                 raw_projector.load_state_dict(resume_ckpt["projector"])
             if ema is not None and "target" in resume_ckpt:
                 ema.target.load_state_dict(resume_ckpt["target"])
+            if ema_projector is not None and "target_projector" in resume_ckpt:
+                ema_projector.target.load_state_dict(resume_ckpt["target_projector"])
+            if is_dino and "objective" in resume_ckpt:
+                objective.load_state_dict(resume_ckpt["objective"])
 
         mp_dtype = amp_dtype if use_amp else None
         use_fp8 = cfg.system.amp == "fp8"
@@ -795,6 +952,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 predictor.train()
             if projector is not None:
                 projector.train()
+            if is_dino:
+                objective.train()
 
             step_in_epoch = 0
             t_window = time.perf_counter()
@@ -829,6 +988,24 @@ def main(argv: Sequence[str] | None = None) -> None:
                             reg_weight=cfg.objective.weight,
                             gather_reg=distributed,
                         )
+                    )
+                elif is_dino:
+                    assert proj_run is not None and ema is not None and ema_projector is not None
+                    loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats = dino_forward_loss(
+                        raw_images=images,
+                        enc_run=enc_run,
+                        proj_run=proj_run,
+                        ema=ema,
+                        ema_projector=ema_projector,
+                        objective=objective,
+                        masker=masker,
+                        mask_gen=mask_gen,
+                        img_size=cfg.encoder.img_size,
+                        use_cls=use_cls,
+                        device=device,
+                        amp_dtype=amp_dtype,
+                        use_amp=use_amp,
+                        update_center=True,
                     )
                 else:
                     assert proj_run is not None
@@ -877,6 +1054,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                         end=cfg.objective.ema_end,
                     )
                     update_ema(ema, encoder, momentum)
+                    if ema_projector is not None and projector is not None:
+                        update_ema(ema_projector, projector, momentum)
 
                 global_step += 1
                 step_in_epoch += 1
@@ -952,6 +1131,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         device=device,
                         amp_dtype=amp_dtype,
                         use_amp=use_amp,
+                        ema_projector=ema_projector,
                     )
                     if val_metrics and is_main:
                         res_msg = (
@@ -995,6 +1175,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                         payload["projector"] = proj_state
                     if ema is not None:
                         payload["target"] = ema.target.state_dict()
+                    if ema_projector is not None:
+                        payload["target_projector"] = ema_projector.target.state_dict()
+                    if is_dino:
+                        payload["objective"] = objective.state_dict()
                     if scaler is not None and scaler.is_enabled():
                         payload["scaler"] = scaler.state_dict()
                     if wsd_cooldown_start_step is not None:

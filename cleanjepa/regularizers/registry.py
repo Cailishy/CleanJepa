@@ -9,6 +9,7 @@ Built-in objectives:
   - `dsreg`: `DSReg` (orthogonal rotation head for disentangled coordinates)
   - `sadl`: `SADL` (encoder-to-latent information bridge wrapping an output regularizer)
   - `ema`: `EMAEncoder` (exponential moving average target encoder; requires `online_encoder`)
+  - `dino`: `DINOLoss` (DINO multi-view self-distillation with teacher centering & sharpening)
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from typing import Any
 from torch import nn
 
 from cleanjepa.configs.schema import ObjectiveConfig
+from cleanjepa.regularizers.dino import DINOLoss
 from cleanjepa.regularizers.dsreg import DSReg
 from cleanjepa.regularizers.ema import EMAEncoder
 from cleanjepa.regularizers.rdmreg import RDMReg
@@ -181,6 +183,18 @@ def _build_ema(cfg: Mapping[str, object]) -> nn.Module:
     return EMAEncoder(online)
 
 
+def _build_dino(cfg: Mapping[str, object]) -> nn.Module:
+    raw_dim = cfg.get("out_dim", cfg.get("proj_dim"))
+    if raw_dim is None:
+        raise KeyError("out_dim")
+    return DINOLoss(
+        out_dim=int(raw_dim),
+        teacher_temp=float(cfg.get("teacher_temp", 0.04)),
+        student_temp=float(cfg.get("student_temp", 0.1)),
+        center_momentum=float(cfg.get("center_momentum", 0.9)),
+    )
+
+
 register_objective("sigreg", _build_sigreg)
 register_objective("rdmreg", _build_rdmreg)
 register_objective("vicreg", _build_vicreg)
@@ -189,3 +203,4 @@ register_objective("svreg", _build_svreg)
 register_objective("dsreg", _build_dsreg)
 register_objective("sadl", _build_sadl)
 register_objective("ema", _build_ema)
+register_objective("dino", _build_dino)

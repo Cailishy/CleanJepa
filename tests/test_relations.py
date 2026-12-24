@@ -21,7 +21,8 @@ from cleanjepa import (
     check_visibility,
     visibility_attention_mask,
 )
-from cleanjepa.relations import ExecutionPlan, plan_execution
+from cleanjepa.primitives import encode_once_and_gather
+from cleanjepa.relations import ExecutionPlan, ReusePlan, analyze_reuse, plan_execution
 
 
 def test_prediction_relation_and_graph_validation_and_grouping() -> None:
@@ -492,3 +493,134 @@ def test_equivalence_preserves_grads_and_distinguishes_unused_from_zero() -> Non
         step()[1].backward()
         opt.step()
         assert branch.item() == pytest.approx(expected)
+
+
+def test_analyze_reuse_masked_multiview_and_causal_graphs() -> None:
+    B, C, M, K = 2, 4, 2, 3
+    ctx_idx = torch.arange(B * C).reshape(B, C)
+    ctx_long = torch.arange(B * (C + 2)).reshape(B, C + 2)
+    tgt_idx = [torch.arange(k * B * M, (k + 1) * B * M).reshape(B, M) for k in range(K)]
+    tgt_long = [torch.arange(k * B * (M + 1), (k + 1) * B * (M + 1)).reshape(B, M + 1) for k in range(2)]
+
+    # 1. I-JEPA masked graph: bidirectional context_reads_target=True forbids prefix sharing.
+    ijepa_rels = [
+        PredictionRelation(
+            f"ijepa_{k}", "ctx", "tgt", ctx_idx, tgt_idx[k],
+            group="targets", visibility="isolated", context_reads_target=True,
+        )
+        for k in range(K)
+    ]
+    ijepa_reuse = analyze_reuse(ijepa_rels)
+    assert isinstance(ijepa_reuse, ReusePlan)
+    assert ijepa_reuse.encode_order == ("ctx", "tgt")
+    assert ijepa_reuse.grad_nodes == frozenset({"ctx"})
+    assert ijepa_reuse.no_grad_nodes == frozenset({"tgt"})
+    assert ijepa_reuse.projection_groups == (("ijepa_0", "ijepa_1", "ijepa_2"),)
+    assert len(ijepa_reuse.execution_plans) == 1
+    assert ijepa_reuse.execution_plans[0].strategy == "folded_batch"
+    assert ijepa_reuse.execution_plans[0].can_share_prefix is False
+
+    # 2. V-JEPA two-group masked graph: short and long groups share local pre-masking projection
+    # on "video" while keeping distinct transformer execution plans.
+    vjepa_rels = [
+        PredictionRelation(
+            f"short_{k}", "video", "teacher", ctx_idx, tgt_idx[k],
+            group="short", visibility="isolated", context_reads_target=False,
+        )
+        for k in range(2)
+    ] + [
+        PredictionRelation(
+            f"long_{k}", "video", "teacher", ctx_long, tgt_long[k],
+            group="long", visibility="isolated", context_reads_target=False,
+        )
+        for k in range(2)
+    ]
+    vjepa_reuse = analyze_reuse(PredictionGraph(tuple(vjepa_rels)))
+    assert vjepa_reuse.encode_order == ("video", "teacher")
+    assert vjepa_reuse.grad_nodes == frozenset({"video"})
+    assert vjepa_reuse.no_grad_nodes == frozenset({"teacher"})
+    assert vjepa_reuse.projection_groups == (("short_0", "short_1", "long_0", "long_1"),)
+    assert [p.strategy for p in vjepa_reuse.execution_plans] == ["shared_prefix", "shared_prefix"]
+    assert all(p.can_share_prefix for p in vjepa_reuse.execution_plans)
+
+    # Distinct source_indices objects (even with equal values) still share pre-masking projection
+    # on "video", but MUST reject transformer prefix sharing in execution_plans.
+    distinct_rels = [
+        PredictionRelation(
+            f"dist_{k}", "video", "teacher", ctx_idx.clone(), tgt_idx[k],
+            group="short", visibility="isolated", context_reads_target=False,
+        )
+        for k in range(2)
+    ]
+    distinct_reuse = analyze_reuse(distinct_rels)
+    assert distinct_reuse.projection_groups == (("dist_0", "dist_1"),)
+    assert len(distinct_reuse.execution_plans) == 1
+    assert distinct_reuse.execution_plans[0].strategy == "folded_batch"
+    assert distinct_reuse.execution_plans[0].can_share_prefix is False
+
+    # 3. Multi-view (LeJEPA): differentiable cross-view graph vs stop-gradient teacher graph.
+    lejepa_rels = [
+        PredictionRelation("v0_to_v1", "v0", "v1", stop_gradient_target=False, stat_axes=(0,)),
+        PredictionRelation("v0_to_v2", "v0", "v2", stop_gradient_target=False, stat_axes=(0,)),
+        PredictionRelation("v1_to_v0", "v1", "v0", stop_gradient_target=False, stat_axes=(0,)),
+        PredictionRelation("v1_to_v2", "v1", "v2", stop_gradient_target=False, stat_axes=(0,)),
+    ]
+    lejepa_reuse = analyze_reuse(lejepa_rels)
+    assert lejepa_reuse.encode_order == ("v0", "v1", "v2")
+    assert lejepa_reuse.grad_nodes == frozenset({"v0", "v1", "v2"})
+    assert lejepa_reuse.no_grad_nodes == frozenset()
+    assert lejepa_reuse.projection_groups == (("v0_to_v1", "v0_to_v2"), ("v1_to_v0", "v1_to_v2"))
+
+    distill_rels = [
+        PredictionRelation("s0_to_t", "v0", "teacher_global", stop_gradient_target=True),
+        PredictionRelation("s1_to_t", "v1", "teacher_global", stop_gradient_target=True),
+    ]
+    distill_reuse = analyze_reuse(distill_rels)
+    assert distill_reuse.encode_order == ("v0", "teacher_global", "v1")
+    assert distill_reuse.grad_nodes == frozenset({"v0", "v1"})
+    assert distill_reuse.no_grad_nodes == frozenset({"teacher_global"})
+    assert distill_reuse.projection_groups == (("s0_to_t",), ("s1_to_t",))
+
+    # 4. Causal action-conditioned graph: shared history prefix + stop-grad future target.
+    actions = [torch.randn(B, 4, 2) for _ in range(K)]
+    causal_rels = [
+        PredictionRelation(
+            f"rollout_{k}", "history", "future", condition=actions[k],
+            group="rollouts", visibility="causal", stop_gradient_target=True, stat_axes=(0,),
+        )
+        for k in range(K)
+    ]
+    causal_reuse = analyze_reuse(causal_rels)
+    assert causal_reuse.encode_order == ("history", "future")
+    assert causal_reuse.grad_nodes == frozenset({"history"})
+    assert causal_reuse.no_grad_nodes == frozenset({"future"})
+    assert causal_reuse.projection_groups == (("rollout_0", "rollout_1", "rollout_2"),)
+    assert len(causal_reuse.execution_plans) == 1
+    assert causal_reuse.execution_plans[0].strategy == "shared_prefix"
+    assert causal_reuse.execution_plans[0].can_share_prefix is True
+    assert causal_reuse.execution_plans[0].causal_prefix is True
+    assert causal_reuse.execution_plans[0].causal_branches is True
+
+    # encode_once_and_gather consumes analyze_reuse directly: encodes each node once with exact
+    # grad / no_grad placement matching grad_nodes and no_grad_nodes.
+    grad_flags: dict[str, list[bool]] = {"v0": [], "v1": [], "teacher_global": []}
+    lin = nn.Linear(4, 4)
+
+    def _make_enc(node: str):
+        def _enc(x: torch.Tensor) -> torch.Tensor:
+            grad_flags[node].append(torch.is_grad_enabled())
+            return lin(x)
+
+        return _enc
+
+    out = encode_once_and_gather(
+        {n: _make_enc(n) for n in grad_flags},
+        {n: torch.randn(B, 4) for n in grad_flags},
+        distill_rels,
+    )
+    assert grad_flags == {"v0": [True], "v1": [True], "teacher_global": [False]}
+    assert out["s0_to_t"][0].requires_grad and not out["s0_to_t"][1].requires_grad
+    assert out["s1_to_t"][0].requires_grad and not out["s1_to_t"][1].requires_grad
+
+    with pytest.raises(ValueError, match="at least one"):
+        analyze_reuse([])

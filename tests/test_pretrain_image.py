@@ -215,6 +215,18 @@ def test_presets_load_and_resolve_and_validate() -> None:
     assert svreg_cfg.objective.weight == pytest.approx(1.0)
     assert svreg_cfg.objective.extra["use_projector"] is True
 
+    dino_cfg = mod.resolve_config(
+        load_config(TrainConfig, REPO_ROOT / "configs" / "dino_vit_s.yaml")
+    )
+    assert dino_cfg.masking.name == "multiview"
+    assert dino_cfg.objective.name == "dino"
+    assert dino_cfg.encoder.extra["use_cls_token"] is True
+    assert dino_cfg.objective.extra["use_projector"] is True
+    assert dino_cfg.objective.extra["proj_dim"] == 2048
+    assert dino_cfg.objective.extra["teacher_temp"] == pytest.approx(0.04)
+    assert dino_cfg.objective.extra["student_temp"] == pytest.approx(0.1)
+    assert dino_cfg.objective.extra["center_momentum"] == pytest.approx(0.9)
+
     # Invalid combinations are rejected loudly.
     bad_ema = TrainConfig()
     bad_ema.masking.name = "multiview"
@@ -228,6 +240,19 @@ def test_presets_load_and_resolve_and_validate() -> None:
     bad_rdm.objective.extra["use_projector"] = False
     with pytest.raises(ValueError, match="use_projector"):
         mod.resolve_config(bad_rdm)
+
+    bad_dino_mask = TrainConfig()
+    bad_dino_mask.masking.name = "multiblock_2d"
+    bad_dino_mask.objective.name = "dino"
+    with pytest.raises(ValueError, match="multiview"):
+        mod.resolve_config(bad_dino_mask)
+
+    bad_dino_proj = TrainConfig()
+    bad_dino_proj.masking.name = "multiview"
+    bad_dino_proj.objective.name = "dino"
+    bad_dino_proj.objective.extra["use_projector"] = False
+    with pytest.raises(ValueError, match="use_projector"):
+        mod.resolve_config(bad_dino_proj)
 
 
 def test_compile_mode_auto_sets_safe_fixed_mask_lengths() -> None:
@@ -808,3 +833,337 @@ def test_masked_forward_loss_independent_matches_eager(use_ema: bool, crt: bool)
             assert (p.grad is None) == (p_r.grad is None), k
             if p.grad is not None and p_r.grad is not None:
                 assert torch.allclose(p.grad, p_r.grad, atol=1e-5, rtol=1e-4), k
+
+
+def _tiny_dino_args(save_dir: Path, **extra_overrides: object) -> list[str]:
+    args = [
+        "--config",
+        str(REPO_ROOT / "configs" / "dino_vit_s.yaml"),
+        "--data.source",
+        "synthetic",
+        "--data.batch_size",
+        "8",
+        "--data.num_workers",
+        "0",
+        "--encoder.img_size",
+        "32",
+        "--encoder.patch_size",
+        "8",
+        "--encoder.embed_dim",
+        "32",
+        "--encoder.depth",
+        "1",
+        "--encoder.heads",
+        "4",
+        "--set",
+        "objective.extra.proj_dim=32",
+        "--set",
+        "objective.extra.proj_hidden_dim=64",
+        "--masking.num_global_views",
+        "2",
+        "--masking.num_local_views",
+        "2",
+        "--optim.warmup_epochs",
+        "1",
+        "--system.amp",
+        "none",
+        "--system.device",
+        "cpu",
+        "--system.seed",
+        "0",
+        "--epochs",
+        "2",
+        "--log_every",
+        "1",
+        "--eval_every",
+        "1",
+        "--save_dir",
+        str(save_dir),
+    ]
+    for key, val in extra_overrides.items():
+        args.extend([f"--{key}", str(val)])
+    return args
+
+
+def test_dino_loss_known_answer_gradients_and_center_update() -> None:
+    from cleanjepa.regularizers import DINOLoss, build_objective, list_objectives
+
+    assert "dino" in list_objectives()
+    built = build_objective(
+        {
+            "objective": "dino",
+            "out_dim": 2,
+            "teacher_temp": 0.5,
+            "student_temp": 1.0,
+            "center_momentum": 0.9,
+        }
+    )
+    assert isinstance(built, DINOLoss)
+
+    # Hand-computed 2 global + 1 local views (V_g=2, V_s=3, B=1, D=2).
+    teacher_out = torch.tensor([[[0.5, 0.0], [0.0, 0.5]]], dtype=torch.float32, requires_grad=True)
+    student_out = torch.tensor(
+        [[[2.0, -2.0], [0.0, 0.0], [1.0, 0.0]]], dtype=torch.float32, requires_grad=True
+    )
+    loss, stats = built(student_out, teacher_out, update_center=True)
+
+    p0 = math.e / (math.e + 1.0)
+    p1 = 1.0 / (math.e + 1.0)
+    ce_01 = math.log(2.0)
+    ce_02 = math.log(math.e + 1.0) - p0
+    ce_10 = math.log(math.exp(2.0) + math.exp(-2.0)) - (2.0 * p1 - 2.0 * p0)
+    ce_12 = math.log(math.e + 1.0) - p1
+    expected_loss = (ce_01 + ce_02 + ce_10 + ce_12) / 4.0
+    assert loss.dtype == torch.float32
+    assert loss.item() == pytest.approx(expected_loss, abs=1e-6)
+
+    # Control: including same-view diagonal pairs (0, 0) and (1, 1) yields a distinct loss.
+    ce_00 = math.log(math.exp(2.0) + math.exp(-2.0)) - (2.0 * p0 - 2.0 * p1)
+    ce_11 = math.log(2.0)
+    all_pairs_loss = (ce_00 + ce_01 + ce_02 + ce_10 + ce_11 + ce_12) / 6.0
+    assert abs(loss.item() - all_pairs_loss) > 0.1
+
+    # Stop-gradient on teacher_out; exact gradient on student_out[:, 1] (only pairs with g=0).
+    loss.backward()
+    assert teacher_out.grad is None
+    assert student_out.grad is not None
+    assert student_out.grad.abs().sum().item() > 0.0
+    expected_grad_s1 = torch.tensor([(0.5 - p0) / 4.0, (0.5 - p1) / 4.0], dtype=torch.float32)
+    torch.testing.assert_close(student_out.grad[0, 1], expected_grad_s1, atol=1e-6, rtol=0.0)
+
+    # Exact EMA center update and lightweight stats.
+    expected_center = torch.tensor([[0.025, 0.025]], dtype=torch.float32)
+    torch.testing.assert_close(built.center, expected_center, atol=1e-6, rtol=0.0)
+    expected_entropy = -(p0 * math.log(p0) + p1 * math.log(p1))
+    assert stats["teacher_entropy"] == pytest.approx(expected_entropy, abs=1e-6)
+    assert stats["center_norm"] == pytest.approx(math.hypot(0.025, 0.025), abs=1e-6)
+
+    # update_center=False and eval() mode both leave center untouched.
+    center_before = built.center.clone()
+    built(student_out.detach(), teacher_out.detach(), update_center=False)
+    assert torch.equal(built.center, center_before)
+    built.eval()
+    built(student_out.detach(), teacher_out.detach(), update_center=True)
+    assert torch.equal(built.center, center_before)
+    built.train()
+
+    # FP32 computation under CPU bfloat16 autocast.
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        bf16_loss, _ = built(
+            student_out.detach().to(torch.bfloat16),
+            teacher_out.detach().to(torch.bfloat16),
+            update_center=False,
+        )
+    assert bf16_loss.dtype == torch.float32
+    assert built.center.dtype == torch.float32
+
+    # Boundary validation rejects bad hyperparameters and shapes.
+    with pytest.raises(ValueError, match="out_dim"):
+        DINOLoss(0)
+    with pytest.raises(ValueError, match="teacher_temp"):
+        DINOLoss(4, teacher_temp=0.0)
+    with pytest.raises(ValueError, match="student_temp"):
+        DINOLoss(4, student_temp=-0.1)
+    with pytest.raises(ValueError, match="center_momentum"):
+        DINOLoss(4, center_momentum=1.0)
+    with pytest.raises(ValueError, match="V_s"):
+        built(torch.zeros(1, 1, 2), torch.zeros(1, 1, 2))
+    with pytest.raises(ValueError, match="feature dim"):
+        built(torch.zeros(1, 3, 4), torch.zeros(1, 2, 4))
+
+
+def test_dino_forward_loss_step_equivalence() -> None:
+    import torch.nn.functional as F
+
+    from cleanjepa import (
+        EMAEncoder,
+        MLPProjector,
+        MultiViewGenerator,
+        ViTEncoder,
+        check_step_equivalence,
+        gpu_normalize_pixels,
+    )
+    from cleanjepa.regularizers import DINOLoss
+
+    mod = _load_recipe("pretrain_image")
+    torch.manual_seed(0)
+    enc = ViTEncoder(img_size=16, patch_size=4, embed_dim=16, depth=1, heads=2, use_cls_token=True)
+    proj = MLPProjector(16, 12, hidden_dim=32)
+    ema = EMAEncoder(enc)
+    ema_proj = EMAEncoder(proj)
+    with torch.no_grad():
+        for p in ema.target.parameters():
+            p.mul_(0.7)
+        for p in ema_proj.target.parameters():
+            p.mul_(0.7)
+
+    dino_loss = DINOLoss(out_dim=12, teacher_temp=0.04, student_temp=0.1, center_momentum=0.9)
+    center_init = torch.linspace(-0.2, 0.2, 12, dtype=torch.float32).unsqueeze(0)
+    with torch.no_grad():
+        dino_loss.center.copy_(center_init)
+    proj_init_buffers = {name: buf.clone() for name, buf in proj.named_buffers()}
+
+    masker = MultiViewGenerator(
+        global_size=16, local_size=16, num_global_views=2, num_local_views=2
+    )
+    raw_images = torch.rand(4, 3, 16, 16)
+    enc.train()
+    proj.train()
+    dino_loss.train()
+
+    def _restore_buffers() -> None:
+        with torch.no_grad():
+            for name, buf in proj.named_buffers():
+                buf.copy_(proj_init_buffers[name])
+            dino_loss.center.copy_(center_init)
+
+    ref_teacher_z_holder: list[torch.Tensor] = []
+
+    def ref_step() -> tuple[torch.Tensor, torch.Tensor]:
+        _restore_buffers()
+        g_views, l_views = masker(raw_images, generator=torch.Generator().manual_seed(123))
+        all_views = [*g_views, *l_views]
+        v_g, v_s, bsz = len(g_views), len(all_views), raw_images.size(0)
+
+        s_stacked = gpu_normalize_pixels(torch.cat(all_views, dim=0))
+        s_feats = enc(s_stacked, return_tokens="cls")
+        s_z = proj(s_feats).reshape(v_s, bsz, -1).transpose(0, 1)  # (B, V_s, D)
+
+        with torch.no_grad():
+            t_stacked = gpu_normalize_pixels(torch.cat(g_views, dim=0))
+            t_feats = ema(t_stacked, return_tokens="cls")
+            t_z = ema_proj(t_feats).reshape(v_g, bsz, -1).transpose(0, 1)  # (B, V_g, D)
+            ref_teacher_z_holder.clear()
+            ref_teacher_z_holder.append(t_z.detach().float())
+
+        t_probs = F.softmax((t_z.detach().float() - center_init) / 0.04, dim=-1)
+        s_log_probs = F.log_softmax(s_z.float() / 0.1, dim=-1)
+        pair_losses = []
+        for g in range(v_g):
+            for s in range(v_s):
+                if g == s:
+                    continue
+                pair_losses.append(-(t_probs[:, g] * s_log_probs[:, s]).sum(dim=-1).mean())
+        loss_ref = torch.stack(pair_losses).mean()
+        diag_ref = s_feats.reshape(v_s, bsz, -1).transpose(0, 1)[:, 0].detach().float()
+        return diag_ref, loss_ref
+
+    def opt_step() -> tuple[torch.Tensor, torch.Tensor]:
+        _restore_buffers()
+        loss, _, _, _, diag_emb, _ = mod.dino_forward_loss(
+            raw_images=raw_images,
+            enc_run=enc,
+            proj_run=proj,
+            ema=ema,
+            ema_projector=ema_proj,
+            objective=dino_loss,
+            masker=masker,
+            mask_gen=torch.Generator().manual_seed(123),
+            img_size=16,
+            use_cls=True,
+            device=torch.device("cpu"),
+            amp_dtype=torch.float32,
+            use_amp=False,
+            update_center=True,
+        )
+        return diag_emb, loss
+
+    params = [*enc.parameters(), *proj.parameters()]
+    check = check_step_equivalence(ref_step, opt_step, params, atol=1e-5, rtol=1e-4)
+    assert check.passed, (
+        f"DINO step mismatch: out={check.max_output_delta}, "
+        f"loss={check.max_loss_delta}, grad={check.max_grad_delta}"
+    )
+
+    # Teacher EMA targets never receive gradients, and center updates match EMA of global views.
+    assert all(p.grad is None for p in (*ema.target.parameters(), *ema_proj.target.parameters()))
+    expected_center = (
+        0.9 * center_init + 0.1 * ref_teacher_z_holder[0].mean(dim=(0, 1)).unsqueeze(0)
+    )
+    torch.testing.assert_close(dino_loss.center, expected_center, atol=1e-6, rtol=0.0)
+
+
+def test_pretrain_image_dino_end_to_end_and_exact_resume(tmp_path: Path) -> None:
+    mod = _load_recipe("pretrain_image")
+    full_dir = tmp_path / "dino_full"
+    resumed_dir = tmp_path / "dino_resumed"
+
+    # Continuous 2-epoch run.
+    mod.main(_tiny_dino_args(full_dir, epochs=2))
+
+    # Resumed epoch 2 starting from epoch_01.pt of the continuous run.
+    mod.main(_tiny_dino_args(resumed_dir, epochs=2, resume=str(full_dir / "epoch_01.pt")))
+
+    full_ckpt = torch.load(full_dir / "epoch_02.pt", map_location="cpu")
+    resumed_ckpt = torch.load(resumed_dir / "epoch_02.pt", map_location="cpu")
+    assert full_ckpt["format"] == mod.CHECKPOINT_FORMAT
+    assert full_ckpt["config"]["objective"]["name"] == "dino"
+    assert full_ckpt["global_step"] == resumed_ckpt["global_step"]
+    assert {
+        "encoder",
+        "projector",
+        "target",
+        "target_projector",
+        "objective",
+        "optimizer",
+        "config",
+        "provenance",
+    } <= set(full_ckpt)
+    assert "predictor" not in full_ckpt
+
+    # Online and EMA target weights diverge after training updates, and center is populated.
+    assert any(
+        not torch.equal(full_ckpt["encoder"][k], full_ckpt["target"][k])
+        for k in full_ckpt["encoder"]
+        if full_ckpt["encoder"][k].is_floating_point()
+    )
+    assert any(
+        not torch.equal(full_ckpt["projector"][k], full_ckpt["target_projector"][k])
+        for k in full_ckpt["projector"]
+        if full_ckpt["projector"][k].is_floating_point()
+    )
+    assert full_ckpt["objective"]["center"].shape == (1, 32)
+    assert full_ckpt["objective"]["center"].abs().sum().item() > 0.0
+
+    # Final-epoch cleanjepa/v2 export loads bit-identically to the EMA teacher encoder.
+    loaded = from_pretrained(full_dir / "pretrained")
+    for k, v in loaded.state_dict().items():
+        assert torch.equal(v, full_ckpt["target"][k]), f"Exported weight mismatch in {k}"
+
+    # Exact epoch-boundary resume: weights, EMA targets, and DINOLoss.center all match.
+    for part in ("encoder", "projector", "target", "target_projector", "objective"):
+        assert full_ckpt[part].keys() == resumed_ckpt[part].keys()
+        for key in full_ckpt[part]:
+            assert torch.allclose(
+                full_ckpt[part][key], resumed_ckpt[part][key], atol=1e-6, rtol=0.0
+            ), f"Weight/state mismatch in {part}.{key}"
+
+    rows = _read_jsonl(full_dir / "metrics.jsonl")
+    train_rows = [r for r in rows if "loss" in r]
+    val_rows = [r for r in rows if "val_loss" in r]
+    assert len(train_rows) >= 2 and len(val_rows) == 2
+    for row in train_rows:
+        assert math.isfinite(float(row["loss"]))
+        assert math.isfinite(float(row["teacher_entropy"]))
+        assert math.isfinite(float(row["center_norm"]))
+        assert 0.996 <= float(row["momentum"]) <= 1.0
+        assert float(row["eff_rank"]) > 1.0
+        assert float(row["emb_std"]) > 0.0
+    for row in val_rows:
+        assert math.isfinite(float(row["val_loss"]))
+        assert float(row["val_eff_rank"]) > 1.0
+
+    full_e2 = [r for r in train_rows if r["epoch"] == 2]
+    resumed_e2 = [
+        r for r in _read_jsonl(resumed_dir / "metrics.jsonl") if r["epoch"] == 2 and "loss" in r
+    ]
+    assert len(full_e2) == len(resumed_e2) and len(full_e2) > 0
+    for r_full, r_res in zip(full_e2, resumed_e2, strict=True):
+        assert r_full["step"] == r_res["step"]
+        assert float(r_full["loss"]) == pytest.approx(float(r_res["loss"]), abs=1e-6)
+        assert float(r_full["teacher_entropy"]) == pytest.approx(
+            float(r_res["teacher_entropy"]), abs=1e-6
+        )
+        assert float(r_full["center_norm"]) == pytest.approx(
+            float(r_res["center_norm"]), abs=1e-6
+        )

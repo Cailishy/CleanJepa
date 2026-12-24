@@ -9,6 +9,8 @@ Helps answer "What limits throughput or batch size?" without hidden hooks or tra
 - `estimate_branch_attention_cost` & `estimate_plan_cost`: relation-aware FLOPs and activation
   memory comparison across `"loop"`, `"folded_batch"`, `"packed_masked"`, and `"shared_prefix"`
   branch execution strategies.
+- `BackendSelection` & `select_shared_prefix_backend`: analytical attention-pair and prefix KV
+  expansion cost selector choosing between `"packed"`, `"sdpa"`, and `"triton"` backends.
 """
 
 from __future__ import annotations
@@ -29,6 +31,27 @@ VALID_COST_STRATEGIES: tuple[str, ...] = (
     "packed_masked",
     "shared_prefix",
 )
+
+_PACKED_MAX_SEQ_LEN: int = 768
+_PACKED_MAX_OVERHEAD_RATIO: float = 2.5
+_TRITON_HEAD_DIMS: tuple[int, ...] = (16, 32, 64, 128)
+
+
+def _shared_prefix_attn_pairs(
+    prefix_len: float,
+    branch_len: float,
+    num_branches: float,
+    *,
+    causal: bool,
+) -> float:
+    """Compute exact two-phase shared-prefix attention query-key pairs."""
+    if causal:
+        return 0.5 * prefix_len * prefix_len + num_branches * (
+            prefix_len * branch_len + 0.5 * branch_len * branch_len
+        )
+    return prefix_len * prefix_len + num_branches * (
+        prefix_len * branch_len + branch_len * branch_len
+    )
 
 
 @dataclass(frozen=True)
@@ -262,10 +285,7 @@ def estimate_branch_attention_cost(
     else:
         tokens_per_layer_int = prefix_len + num_branches * branch_len
         prefix_copies = 1
-        if causal:
-            attn_pairs = 0.5 * C * C + K * (C * M + 0.5 * M * M)
-        else:
-            attn_pairs = C * C + K * (C * M + M * M)
+        attn_pairs = _shared_prefix_attn_pairs(C, M, K, causal=causal)
 
     tokens_per_layer = float(tokens_per_layer_int)
     proj_flops = 8.0 * B * tokens_per_layer * D * D * layers
@@ -323,4 +343,122 @@ def estimate_plan_cost(
         skip_final_prefix_mlp=plan.can_skip_final_prefix_mlp,
         mlp_ratio=mlp_ratio,
         bytes_per_elem=bytes_per_elem,
+    )
+
+
+@dataclass(frozen=True)
+class BackendSelection:
+    """Cost-driven shared-prefix attention backend selection and analytical trade-off metrics."""
+
+    backend: str
+    packed_attn_pairs: float
+    split_attn_pairs: float
+    packed_overhead_ratio: float
+    kv_expansion_bytes: int
+    reason: str
+
+
+def select_shared_prefix_backend(
+    batch_size: int,
+    prefix_len: int,
+    branch_len: int,
+    num_branches: int,
+    dim: int,
+    num_heads: int,
+    *,
+    is_cuda: bool = False,
+    has_triton: bool = False,
+    grad_enabled: bool = True,
+    causal: bool = False,
+    bytes_per_elem: int = 2,
+    memory_budget_bytes: int | None = None,
+    has_triton_backward: bool = False,
+) -> BackendSelection:
+    """Select `"packed"`, `"sdpa"`, or `"triton"` for shared-prefix attention from shape and cost.
+
+    Compares dense packed attention pairs `(C + K * M)^2` against split shared-prefix attention
+    pairs (`C^2 + K * (C * M + M^2)`, or `0.5 * C^2 + K * (C * M + 0.5 * M^2)` when `causal=True`)
+    and estimates the `K`-way expanded prefix KV allocation `2 * B * K * C * D * bytes_per_elem`
+    required by `"sdpa"`.
+
+    Args:
+        batch_size: Batch size `B >= 0`.
+        prefix_len: Shared prefix token length `C >= 0`.
+        branch_len: Per-branch token length `M >= 0`.
+        num_branches: Number of branches `K >= 0`.
+        dim: Embedding dimension `D >= 1`, divisible by `num_heads`.
+        num_heads: Number of attention heads `H >= 1`.
+        is_cuda: Whether execution targets a CUDA device.
+        has_triton: Whether the Triton shared-prefix kernel is available.
+        grad_enabled: Whether autograd is active for the call.
+        causal: Whether prefix and branch self-attention are causal triangles.
+        bytes_per_elem: Bytes per KV tensor element (`2` for BF16/FP16, `4` for FP32).
+        memory_budget_bytes: Optional upper bound (> 0) on `"sdpa"` prefix KV expansion bytes.
+        has_triton_backward: Whether the Triton backend supports backward pass under autograd.
+
+    Returns:
+        `BackendSelection` with the selected backend, analytical pair counts, overhead ratio,
+        estimated KV expansion bytes, and selection reason tag.
+    """
+    if batch_size < 0:
+        raise ValueError(f"batch_size must be >= 0, got {batch_size}.")
+    if prefix_len < 0:
+        raise ValueError(f"prefix_len must be >= 0, got {prefix_len}.")
+    if branch_len < 0:
+        raise ValueError(f"branch_len must be >= 0, got {branch_len}.")
+    if num_branches < 0:
+        raise ValueError(f"num_branches must be >= 0, got {num_branches}.")
+    if dim < 1:
+        raise ValueError(f"dim must be >= 1, got {dim}.")
+    if num_heads < 1:
+        raise ValueError(f"num_heads must be >= 1, got {num_heads}.")
+    if dim % num_heads != 0:
+        raise ValueError(f"dim ({dim}) must be divisible by num_heads ({num_heads}).")
+    if bytes_per_elem < 1:
+        raise ValueError(f"bytes_per_elem must be >= 1, got {bytes_per_elem}.")
+    if memory_budget_bytes is not None and memory_budget_bytes <= 0:
+        raise ValueError(f"memory_budget_bytes must be > 0, got {memory_budget_bytes}.")
+
+    C = float(prefix_len)
+    M = float(branch_len)
+    K = float(num_branches)
+    packed_pairs = (C + K * M) * (C + K * M)
+    split_pairs = _shared_prefix_attn_pairs(C, M, K, causal=causal)
+    packed_overhead_ratio = packed_pairs / max(split_pairs, 1.0)
+    kv_expansion_bytes = 2 * batch_size * num_branches * prefix_len * dim * bytes_per_elem
+
+    head_dim = dim // num_heads
+    triton_eligible = (
+        is_cuda
+        and has_triton
+        and prefix_len > 0
+        and num_branches > 1
+        and head_dim in _TRITON_HEAD_DIMS
+        and (not grad_enabled or has_triton_backward)
+    )
+
+    if prefix_len == 0 or num_branches <= 1 or batch_size == 0 or branch_len == 0:
+        backend, reason = "sdpa", "degenerate_shape"
+    elif memory_budget_bytes is not None and kv_expansion_bytes > memory_budget_bytes:
+        if triton_eligible:
+            backend, reason = "triton", "memory_budget_triton"
+        else:
+            backend, reason = "packed", "memory_budget_packed"
+    elif (
+        prefix_len + num_branches * branch_len <= _PACKED_MAX_SEQ_LEN
+        and packed_overhead_ratio <= _PACKED_MAX_OVERHEAD_RATIO
+    ):
+        backend, reason = "packed", "small_packed_zero_expansion"
+    elif triton_eligible:
+        backend, reason = "triton", "large_seq_triton_zero_expansion"
+    else:
+        backend, reason = "sdpa", "large_seq_split_sdpa"
+
+    return BackendSelection(
+        backend=backend,
+        packed_attn_pairs=packed_pairs,
+        split_attn_pairs=split_pairs,
+        packed_overhead_ratio=packed_overhead_ratio,
+        kv_expansion_bytes=kv_expansion_bytes,
+        reason=reason,
     )

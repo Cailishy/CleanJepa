@@ -23,13 +23,17 @@ if TYPE_CHECKING:
         mps_sigreg_epps_pulley,
         mps_visreg_shape_loss,
     )
-    from cleanjepa.systems.prefix_attn_kernel import fused_branch_prefix_attention
+    from cleanjepa.systems.prefix_attn_kernel import (
+        HAS_TRITON_BACKWARD,
+        fused_branch_prefix_attention,
+    )
     from cleanjepa.systems.rdmreg_kernel import fused_rdmreg_loss
     from cleanjepa.systems.rope_kernel import fused_apply_rope, fused_apply_rope_qk
     from cleanjepa.systems.sigreg_kernel import HAS_TRITON, fused_sigreg_epps_pulley
 
 _KERNEL_MODULES = {
     "HAS_TRITON": "sigreg_kernel",
+    "HAS_TRITON_BACKWARD": "prefix_attn_kernel",
     "fused_apply_rope": "rope_kernel",
     "fused_apply_rope_qk": "rope_kernel",
     "fused_branch_prefix_attention": "prefix_attn_kernel",
@@ -58,6 +62,7 @@ __all__ = [
     "FP8_RECIPES",
     "HAS_MPS_SHADERS",
     "HAS_TRITON",
+    "HAS_TRITON_BACKWARD",
     "apply_activation_checkpointing",
     "apply_fp8",
     "apply_fsdp2",
