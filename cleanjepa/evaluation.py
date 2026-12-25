@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from cleanjepa.cost import StepProfiler
 from cleanjepa.models.jepa import JEPAWorldModel
 from cleanjepa.utils import eval_mode
 
@@ -69,6 +70,10 @@ def effective_rank(emb: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
     return entropy.exp()
 
 
+def _embedding_std(emb: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    return (_flatten_samples(emb).var(dim=0, unbiased=False) + eps).sqrt()
+
+
 @torch.no_grad()
 def latent_diagnostics(emb: torch.Tensor, eps: float = 1e-6) -> dict[str, torch.Tensor]:
     """Compute representation collapse and temporal dynamics diagnostics in FP32.
@@ -84,8 +89,7 @@ def latent_diagnostics(emb: torch.Tensor, eps: float = 1e-6) -> dict[str, torch.
             - `eff_rank`: Spectral effective rank in [1, min(M, D)].
             - `delta_norm`: Mean L2 norm of single-step temporal changes (only when T >= 2).
     """
-    flat = _flatten_samples(emb)
-    std = (flat.var(dim=0, unbiased=False) + eps).sqrt()
+    std = _embedding_std(emb, eps)
     stats: dict[str, torch.Tensor] = {
         "emb_std": std.mean(),
         "emb_min_std": std.min(),
@@ -98,6 +102,30 @@ def latent_diagnostics(emb: torch.Tensor, eps: float = 1e-6) -> dict[str, torch.
         stats["delta_norm"] = delta.norm(p=2, dim=-1).mean()
 
     return stats
+
+
+def training_log_metrics(emb: torch.Tensor, profiler: StepProfiler | None) -> dict[str, object]:
+    """Log a (B, D) batch, preserving the original std floor and computing the spectrum once."""
+    if profiler is None:
+        return {key: value.item() for key, value in latent_diagnostics(emb).items()}
+
+    report = diagnose_training_step(emb, profiler=profiler)
+    # Collapse warnings use unsmoothed variance, unlike the existing training log fields.
+    std = _embedding_std(emb)
+    return {
+        "eff_rank": report.effective_rank,
+        "emb_std": std.mean().item(),
+        "emb_min_std": std.min().item(),
+        "diagnostics": {
+            "isotropy": report.isotropy,
+            "top1_energy": report.top1_energy,
+            "top10_energy": report.top10_energy,
+            "warnings": list(report.warnings),
+            "stage_ms": report.stage_ms,
+            "peak_mib": report.peak_mib,
+            "limiting_stage": report.limiting_stage,
+        },
+    }
 
 
 @torch.no_grad()

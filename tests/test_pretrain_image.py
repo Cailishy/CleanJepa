@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from helpers import _load_recipe
+from helpers import _check_training_diagnostics, _load_recipe
 
 from cleanjepa import from_pretrained
 from cleanjepa.configs import OptimConfig, TrainConfig, load_config
@@ -453,7 +453,9 @@ def test_pretrain_image_exact_resume(tmp_path: Path, mode: str) -> None:
     mod.main(make_args(full_dir, epochs=2))
 
     # Resumed epoch 2 starting from epoch_01.pt of the continuous run.
-    mod.main(make_args(resumed_dir, epochs=2, resume=str(full_dir / "epoch_01.pt")))
+    mod.main(
+        make_args(resumed_dir, epochs=2, log_diagnostics=True, resume=str(full_dir / "epoch_01.pt"))
+    )
 
     full_ckpt = torch.load(full_dir / "epoch_02.pt", map_location="cpu")
     resumed_ckpt = torch.load(resumed_dir / "epoch_02.pt", map_location="cpu")
@@ -1410,3 +1412,8 @@ def test_pretrain_image_multires_dino_and_lejepa_end_to_end(tmp_path: Path, meth
     for row in val_rows:
         assert math.isfinite(float(row["val_loss"]))
         assert float(row["val_eff_rank"]) > 1.0
+
+
+def test_pretrain_image_diagnostics(tmp_path: Path) -> None:
+    mod = _load_recipe("pretrain_image")
+    _check_training_diagnostics(mod.main, _tiny_ijepa_args, tmp_path)

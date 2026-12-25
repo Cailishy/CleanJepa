@@ -1,6 +1,7 @@
 """Shared fixtures and helpers for the CleanJepa tests."""
 
 import importlib.util
+import json
 import math
 import sys
 from pathlib import Path
@@ -234,3 +235,38 @@ def rope_rotate(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
     x1, x2 = x.unflatten(-1, (-1, 2)).unbind(-1)  # (..., L, d / 2) each
     rotated = torch.stack((-x2, x1), dim=-1).flatten(-2)  # (..., L, d)
     return x * cos + rotated * sin
+
+
+def _check_training_diagnostics(main, make_args, tmp_path: Path) -> None:
+    """Compare a CPU training run with the same run logging stage and geometry metrics."""
+    plain, traced = tmp_path / "plain", tmp_path / "traced"
+    main(make_args(plain, epochs=1, log_every=3))
+    rng = torch.get_rng_state()
+    main(make_args(traced, epochs=1, log_every=3, log_diagnostics=True))
+    assert torch.equal(rng, torch.get_rng_state())
+
+    baseline, observed = (
+        torch.load(path / "epoch_01.pt", map_location="cpu") for path in (plain, traced)
+    )
+    for part in ("encoder", "predictor", "target", "optimizer"):
+        torch.testing.assert_close(baseline[part], observed[part], rtol=0, atol=0)
+
+    def rows(path):
+        records = map(json.loads, (path / "metrics.jsonl").read_text().splitlines())
+        return [row for row in records if "loss" in row]
+
+    reference = rows(plain)
+    last = baseline["global_step"]
+    assert [row["step"] for row in reference] == [*range(3, last, 3), last]
+    for before, after in zip(reference, rows(traced), strict=True):
+        assert "diagnostics" not in before
+        for key in ("step", "loss", "grad_norm", "eff_rank", "emb_std", "emb_min_std"):
+            assert before[key] == after[key]
+        report = after["diagnostics"]
+        assert 0 <= report["isotropy"] <= 1
+        assert 0 < report["top1_energy"] <= 1
+        assert isinstance(report["warnings"], list)
+        times = report["stage_ms"]
+        assert set(times) == {"forward", "backward_update"}
+        assert all(ms >= 0 for ms in times.values())
+        assert report["limiting_stage"] == max(times, key=times.get)

@@ -49,13 +49,17 @@ Examples:
       --encoder.patch_size 8 --encoder.embed_dim 32 --encoder.depth 1 --encoder.heads 4 \\
       --predictor.pred_dim 16 --predictor.depth 1 --predictor.heads 4 \\
       --masking.num_targets 4 --masking.min_keep 2 --system.amp none --epochs 2
+
+Use --log_diagnostics to include main-rank geometry, collapse warnings and timings in
+metrics.jsonl at each training log step. Timings cover forward/loss and backward/update
+(including EMA), excluding data loading, device transfer and logging.
 """
 
 from __future__ import annotations
 
 import time
 from collections.abc import Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +79,7 @@ from cleanjepa import (
     EMAEncoder,
     MLPProjector,
     PredictionRelation,
+    StepProfiler,
     all_gather_with_grad,
     analyze_reuse,
     build_encoder,
@@ -88,7 +93,6 @@ from cleanjepa import (
     gpu_normalize_pixels,
     import_encoder_modules,
     init_distributed,
-    latent_diagnostics,
     maybe_compile,
     pick_device,
     resolve_target,
@@ -102,6 +106,7 @@ from cleanjepa.configs import (
     to_dict,
 )
 from cleanjepa.data import build_video_dataset, gpu_video_random_resized_crop, split_episodes
+from cleanjepa.evaluation import training_log_metrics
 from cleanjepa.masking import build_masker
 from cleanjepa.optim import (
     apply_lr_wd,
@@ -741,66 +746,68 @@ def main(argv: Sequence[str] | None = None) -> None:
                 wd = compute_wd(global_step, total_steps, cfg.optim)
                 apply_lr_wd(optimizer, lr, wd)
 
-                loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats = video_forward_loss(
-                    clips_btchw=clips,
-                    enc_run=enc_run,
-                    pred_run=pred_run,
-                    proj_run=proj_run,
-                    ema=ema,
-                    objective=objective,
-                    masker=masker,
-                    mask_gen=mask_gen,
-                    img_size=cfg.encoder.img_size,
-                    random_crop=random_crop,
-                    device=device,
-                    amp_dtype=amp_dtype,
-                    use_amp=use_amp,
-                    reg_weight=cfg.objective.weight,
-                    gather_reg=distributed,
+                should_log = is_main and (
+                    (cfg.log_every > 0 and (global_step + 1) % cfg.log_every == 0)
+                    or step_in_epoch + 1 == steps_per_epoch
                 )
+                profiler = StepProfiler(device) if should_log and cfg.log_diagnostics else None
+                with profiler.stage("forward") if profiler else nullcontext():
+                    loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats = video_forward_loss(
+                        clips_btchw=clips,
+                        enc_run=enc_run,
+                        pred_run=pred_run,
+                        proj_run=proj_run,
+                        ema=ema,
+                        objective=objective,
+                        masker=masker,
+                        mask_gen=mask_gen,
+                        img_size=cfg.encoder.img_size,
+                        random_crop=random_crop,
+                        device=device,
+                        amp_dtype=amp_dtype,
+                        use_amp=use_amp,
+                        reg_weight=cfg.objective.weight,
+                        gather_reg=distributed,
+                    )
 
-                optimizer.zero_grad(set_to_none=True)
-                max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
-                if scaler is not None and scaler.is_enabled():
-                    scaler.scale(loss).backward()
-                    scaler.unscale_(optimizer)
-                    norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
-                    grad_norm = float(
-                        (norm_t.full_tensor() if hasattr(norm_t, "full_tensor") else norm_t).item()
-                    )
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    loss.backward()
-                    norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
-                    grad_norm = float(
-                        (norm_t.full_tensor() if hasattr(norm_t, "full_tensor") else norm_t).item()
-                    )
-                    optimizer.step()
+                with profiler.stage("backward_update") if profiler else nullcontext():
+                    optimizer.zero_grad(set_to_none=True)
+                    max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
+                    if scaler is not None and scaler.is_enabled():
+                        scaler.scale(loss).backward()
+                        scaler.unscale_(optimizer)
+                        norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
+                        grad_norm = float(
+                            (norm_t.full_tensor() if hasattr(norm_t, "full_tensor") else norm_t).item()
+                        )
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        loss.backward()
+                        norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
+                        grad_norm = float(
+                            (norm_t.full_tensor() if hasattr(norm_t, "full_tensor") else norm_t).item()
+                        )
+                        optimizer.step()
 
-                momentum: float | None = None
-                if ema is not None:
-                    momentum = linear_ema_momentum(
-                        global_step,
-                        total_steps,
-                        start=cfg.objective.ema_start,
-                        end=cfg.objective.ema_end,
-                    )
-                    update_ema(ema, encoder, momentum)
+                    momentum: float | None = None
+                    if ema is not None:
+                        momentum = linear_ema_momentum(
+                            global_step,
+                            total_steps,
+                            start=cfg.objective.ema_start,
+                            end=cfg.objective.ema_end,
+                        )
+                        update_ema(ema, encoder, momentum)
 
                 global_step += 1
                 step_in_epoch += 1
                 clips_window += clips.size(0) * world_size
 
-                should_log = (
-                    (cfg.log_every > 0 and global_step % cfg.log_every == 0)
-                    or step_in_epoch == steps_per_epoch
-                )
-                if should_log and is_main:
+                if should_log:
                     synchronize(device)
                     elapsed = max(time.perf_counter() - t_window, 1e-6)
                     clips_per_s = clips_window / elapsed
-                    diag = latent_diagnostics(diag_emb)
                     record: dict[str, object] = {
                         "epoch": epoch,
                         "step": global_step,
@@ -809,9 +816,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         "reg_loss": float(reg_loss.item()),
                         "cos_sim": float(cos_sim.item()),
                         "grad_norm": grad_norm,
-                        "eff_rank": float(diag["eff_rank"].item()),
-                        "emb_std": float(diag["emb_std"].item()),
-                        "emb_min_std": float(diag["emb_min_std"].item()),
+                        **training_log_metrics(diag_emb, profiler),
                         "lr": lr,
                         "wd": wd,
                         "clips_per_s": round(clips_per_s, 1),

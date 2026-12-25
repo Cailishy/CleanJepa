@@ -24,7 +24,7 @@ from cleanjepa.cost import (
     estimate_plan_cost,
     select_shared_prefix_backend,
 )
-from cleanjepa.evaluation import RepresentationReport, diagnose_training_step
+from cleanjepa.evaluation import RepresentationReport, diagnose_training_step, training_log_metrics
 from cleanjepa.models.vit import TransformerBlock
 from cleanjepa.relations import plan_execution
 
@@ -624,6 +624,18 @@ def test_select_shared_prefix_backend_triton_budget_degenerate_and_validation() 
     ):
         with pytest.raises(ValueError, match=match):
             select_shared_prefix_backend(*args, **kwargs)
+
+
+def test_training_log_metrics_preserves_std_floor_and_flags_collapse() -> None:
+    emb = torch.ones(8, 4)
+    basic = training_log_metrics(emb, None)
+    assert basic["emb_std"] == pytest.approx(1e-3)
+    logged = training_log_metrics(emb, StepProfiler())
+    report = logged.pop("diagnostics")
+    assert logged == basic
+    assert report["warnings"] == ["low_rank", "low_variance"]
+    assert report["top1_energy"] == 0.0
+    assert report["isotropy"] == 0.0
 
 
 def test_diagnose_training_step_collapse_controls_and_healthy_report() -> None:
