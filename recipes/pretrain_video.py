@@ -76,6 +76,7 @@ from cleanjepa import (
     MLPProjector,
     PredictionRelation,
     all_gather_with_grad,
+    analyze_reuse,
     build_encoder,
     build_objective,
     build_predictor,
@@ -352,13 +353,22 @@ def video_forward_loss(
             h = enc_run(video)  # (B, N, D)
         h_norm = F.layer_norm(h.float(), (h.size(-1),))
 
-        ctx_list: list[torch.Tensor] | None = None
-        if len(relations) > 1:
+        reuse = analyze_reuse(relations, include_plans=False)
+        rel_by_name = {rel.name: rel for rel in relations}
+        ctx_by_name: dict[str, torch.Tensor] = {}
+        if any(len(group) > 1 for group in reuse.projection_groups):
             from cleanjepa import MaskedPredictor, VideoViTEncoder
 
             raw_enc, raw_pred = unwrap_model(enc_run), unwrap_model(pred_run)
             if type(raw_enc) is VideoViTEncoder and type(raw_pred) is MaskedPredictor:
-                ctx_list = enc_run(video, mask_indices=[rel.source_indices for rel in relations])
+                for group in reuse.projection_groups:
+                    if len(group) > 1:
+                        group_ctx = enc_run(
+                            video,
+                            mask_indices=[rel_by_name[name].source_indices for name in group],
+                        )
+                        for name, ctx_tensor in zip(group, group_ctx, strict=True):
+                            ctx_by_name[name] = ctx_tensor
 
         group_losses: list[torch.Tensor] = []
         group_cos_sims: list[torch.Tensor] = []
@@ -367,9 +377,8 @@ def video_forward_loss(
                 gather_tokens(h_norm, rel.target_indices),
                 stop_gradient=rel.stop_gradient_target,
             )
-            if ctx_list is not None:
-                ctx = ctx_list[group_idx]
-            else:
+            ctx = ctx_by_name.get(rel.name)
+            if ctx is None:
                 ctx = enc_run(video, mask_indices=rel.source_indices)
             pred = pred_run(
                 ctx,
@@ -630,6 +639,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             strategy=strategy,
             mp_dtype=mp_dtype,
             grad_checkpointing=grad_checkpointing,
+            static_graph=True,
             fp8=use_fp8,
             fp8_recipe=cfg.system.fp8_recipe,
         )
@@ -640,11 +650,21 @@ def main(argv: Sequence[str] | None = None) -> None:
             strategy=strategy,
             mp_dtype=mp_dtype,
             grad_checkpointing=grad_checkpointing,
+            static_graph=True,
             fp8=use_fp8,
             fp8_recipe=cfg.system.fp8_recipe,
         )
         projector: nn.Module | None = None
         if raw_projector is not None:
+            if (
+                distributed
+                and strategy == "ddp"
+                and any(
+                    isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d))
+                    for m in raw_projector.modules()
+                )
+            ):
+                raw_projector = nn.SyncBatchNorm.convert_sync_batchnorm(raw_projector)
             has_proj_params = any(p.requires_grad for p in raw_projector.parameters())
             projector = wrap_distributed(
                 raw_projector,

@@ -61,7 +61,8 @@ class DINOLoss(nn.Module):
         teacher_out: torch.Tensor,
         *,
         update_center: bool = True,
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+        stat_axes: tuple[int, ...] = (0, 1),
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute cross-view DINO loss in FP32 and optionally update the teacher center.
 
         Args:
@@ -70,11 +71,13 @@ class DINOLoss(nn.Module):
             teacher_out: Teacher global-view logits of shape `(B, V_g, D)` with `1 <= V_g <= V_s`
                 and `V_s >= 2`. Always detached internally (stop-gradient target).
             update_center: Update the running FP32 `center` buffer when `self.training` is True.
+            stat_axes: Tensor axes of `teacher_out` pooled when updating the teacher center
+                (default `(0, 1)`, pooling across batch and global views).
 
         Returns:
             `(loss, stats)` where `loss` is an FP32 scalar averaged over batch `B` and the
             `V_g * (V_s - 1)` off-diagonal cross-view pairs (`g != s`), and `stats` contains
-            `{"teacher_entropy": float, "center_norm": float}`.
+            detached 0-D FP32 scalar tensors `{"teacher_entropy": Tensor, "center_norm": Tensor}`.
         """
         if student_out.ndim != 3:
             raise ValueError(
@@ -98,6 +101,19 @@ class DINOLoss(nn.Module):
             raise ValueError(
                 f"Expected 1 <= V_g <= V_s and V_s >= 2, got V_g={V_g}, V_s={V_s}"
             )
+        if (
+            not isinstance(stat_axes, tuple)
+            or len(stat_axes) != 2
+            or any(
+                not isinstance(ax, int) or isinstance(ax, bool) or not -3 <= ax < 3
+                for ax in stat_axes
+            )
+            or {ax % 3 for ax in stat_axes} != {0, 1}
+        ):
+            raise ValueError(
+                "stat_axes must cover batch and view axes (0, 1) for 3D teacher_out, "
+                f"got {stat_axes!r}"
+            )
 
         with disable_autocast(student_out.device):
             teacher_fp32 = teacher_out.detach().float()  # (B, V_g, D)
@@ -117,7 +133,7 @@ class DINOLoss(nn.Module):
 
             if self.training and update_center:
                 with torch.no_grad():
-                    batch_center = teacher_fp32.mean(dim=(0, 1), keepdim=False).unsqueeze(0)
+                    batch_center = teacher_fp32.mean(dim=stat_axes, keepdim=False).unsqueeze(0)
                     if dist.is_available() and dist.is_initialized():
                         dist.all_reduce(batch_center, op=dist.ReduceOp.SUM)
                         batch_center.div_(dist.get_world_size())
@@ -133,6 +149,6 @@ class DINOLoss(nn.Module):
                 center_norm = self.center.float().norm()
 
         return loss, {
-            "teacher_entropy": float(teacher_entropy.item()),
-            "center_norm": float(center_norm.item()),
+            "teacher_entropy": teacher_entropy.detach(),
+            "center_norm": center_norm.detach(),
         }

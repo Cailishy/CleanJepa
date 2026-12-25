@@ -1986,3 +1986,91 @@ def test_jepa_world_model_predict_branches_rejects_patches():
     )
     with pytest.raises(ValueError, match="representation='cls'"):
         wm.predict_branches(torch.randn(2, 2, 16), torch.randn(2, 3, 2))
+
+
+def test_vit_multires_pos_embed_interpolation():
+    import torch.nn.functional as F
+
+    torch.manual_seed(0)
+    enc = ViTEncoder(img_size=224, patch_size=16, embed_dim=16, depth=1, heads=2).eval()
+
+    # Fast path at native 224x224 matches uninterpolated pos_embed bit-for-bit.
+    native_pos = enc._interpolate_pos_embed(14, 14)
+    assert torch.equal(native_pos, enc.pos_embed[:, 1:])
+
+    x_native = torch.randn(2, 3, 224, 224)
+    with torch.no_grad():
+        got_all = enc(x_native, return_tokens="all")
+        patches = enc.patch_embed(x_native).flatten(2).transpose(1, 2) + enc.pos_embed[:, 1:]
+        cls = (enc.cls_token + enc.pos_embed[:, :1]).expand(2, -1, -1)
+        legacy = enc.norm(enc.blocks[0](torch.cat([cls, patches], dim=1)))
+        assert torch.equal(got_all, legacy)
+        assert enc(x_native, return_tokens="cls").shape == (2, 16)
+        assert enc(x_native, return_tokens="patches").shape == (2, 196, 16)
+
+    # Smaller square 96x96 (6x6 patches) matches explicit bicubic interpolation and shapes.
+    x_96 = torch.randn(2, 3, 96, 96)
+    expected_pos_6x6 = (
+        F.interpolate(
+            enc.pos_embed[:, 1:].reshape(1, 14, 14, 16).permute(0, 3, 1, 2).float(),
+            size=(6, 6),
+            mode="bicubic",
+            align_corners=False,
+        )
+        .permute(0, 2, 3, 1)
+        .reshape(1, 36, 16)
+        .to(dtype=enc.pos_embed.dtype)
+    )
+    assert torch.equal(enc._interpolate_pos_embed(6, 6), expected_pos_6x6)
+    with torch.no_grad():
+        out_96_cls = enc(x_96, return_tokens="cls")
+        assert out_96_cls.shape == (2, 16)
+        assert enc(x_96, return_tokens="patches").shape == (2, 36, 16)
+        assert enc(x_96, return_tokens="patches", pool=2).shape == (2, 9, 16)
+        assert enc(x_96, return_tokens="all").shape == (2, 37, 16)
+
+    # Rectangular 64x96 (4x6 = 24 patches) preserves height vs width orientation.
+    x_rect = torch.randn(2, 3, 64, 96)
+    with torch.no_grad():
+        assert enc(x_rect, return_tokens="cls").shape == (2, 16)
+        assert enc(x_rect, return_tokens="patches").shape == (2, 24, 16)
+        assert enc(x_rect, return_tokens="all").shape == (2, 25, 16)
+
+    ramp_enc = ViTEncoder(img_size=224, patch_size=16, embed_dim=16, depth=1, heads=2).eval()
+    rows = torch.linspace(0.0, 1.0, 14).view(14, 1).expand(14, 14)
+    cols = torch.linspace(0.0, 1.0, 14).view(1, 14).expand(14, 14)
+    with torch.no_grad():
+        ramp_enc.pos_embed.zero_()
+        ramp_enc.pos_embed[0, 1:, 0] = rows.reshape(-1)
+        ramp_enc.pos_embed[0, 1:, 1] = cols.reshape(-1)
+        ramp_enc.pos_embed[0, 1:, 2] = 0.75  # Constant channel must stay constant everywhere.
+    interp_rect = ramp_enc._interpolate_pos_embed(4, 6).reshape(4, 6, 16)
+    assert torch.allclose(interp_rect[:, :, 0], interp_rect[:, :1, 0].expand(4, 6), atol=1e-5)
+    assert (interp_rect[1:, 0, 0] > interp_rect[:-1, 0, 0]).all()
+    assert torch.allclose(interp_rect[:, :, 1], interp_rect[:1, :, 1].expand(4, 6), atol=1e-5)
+    assert (interp_rect[0, 1:, 1] > interp_rect[0, :-1, 1]).all()
+    assert torch.allclose(interp_rect[:, :, 2], torch.full((4, 6), 0.75), atol=1e-5)
+
+    # Gradients flow into learned pos_embed (CLS and patch entries) through bicubic interpolation.
+    enc.train()
+    enc.zero_grad(set_to_none=True)
+    enc(x_96, return_tokens="cls").square().mean().backward()
+    assert enc.pos_embed.grad is not None
+    assert torch.isfinite(enc.pos_embed.grad).all()
+    assert enc.pos_embed.grad[:, 0].abs().sum().item() > 0.0
+    assert enc.pos_embed.grad[:, 1:].abs().sum().item() > 0.0
+
+    # Fixed sin-cos pos_embed without CLS token also works on rectangular inputs.
+    sincos_enc = ViTEncoder(
+        img_size=224, patch_size=16, embed_dim=16, depth=1, heads=2,
+        use_cls_token=False, pos_embed_type="sincos",
+    )
+    out_sincos = sincos_enc(x_rect, return_tokens="patches")
+    assert out_sincos.shape == (2, 24, 16)
+    out_sincos.square().mean().backward()
+    assert sincos_enc.patch_embed.weight.grad is not None
+
+    # Non-divisible input resolutions raise a ValueError naming (H, W) and patch_size.
+    for bad_hw in ((100, 96), (96, 100)):
+        with pytest.raises(ValueError, match=r"patch_size.*16"):
+            enc(torch.randn(1, 3, *bad_hw))

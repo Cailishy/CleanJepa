@@ -1,4 +1,4 @@
-"""PyTorch branch attention shared by eager execution and the Triton backward pass."""
+"""Pure-PyTorch branch attention over a shared prefix used by SDPA dispatch and Triton fallback."""
 
 from __future__ import annotations
 

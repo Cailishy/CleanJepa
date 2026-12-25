@@ -528,3 +528,102 @@ def test_pretrain_video_grad_checkpointing_parity(tmp_path: Path) -> None:
         assert torch.allclose(plain_state[key], ckpt_state[key], atol=1e-5, rtol=0.0), (
             f"Activation checkpointing mismatch in {key}"
         )
+
+
+def test_pretrain_video_multigroup_projection_reuse() -> None:
+    import torch.nn.functional as F
+
+    from cleanjepa import (
+        EMAEncoder,
+        MaskedPredictor,
+        VideoViTEncoder,
+        check_step_equivalence,
+        gather_tokens,
+        gpu_normalize_pixels,
+    )
+
+    mod = _load_recipe("pretrain_video")
+    torch.manual_seed(0)
+    enc = VideoViTEncoder(
+        num_frames=4,
+        img_size=16,
+        patch_size=8,
+        tubelet_size=2,
+        embed_dim=16,
+        depth=1,
+        heads=2,
+    )
+    pred = MaskedPredictor(
+        num_tokens=8,
+        enc_dim=16,
+        pred_dim=8,
+        depth=1,
+        heads=2,
+        num_mask_tokens=2,
+    )
+    ema = EMAEncoder(enc)
+    with torch.no_grad():
+        for p in ema.target.parameters():
+            p.mul_(0.8)
+
+    clips = torch.rand(2, 4, 3, 16, 16)
+    mask_groups = [
+        (torch.tensor([[0, 1, 2, 3], [1, 2, 3, 4]]), torch.tensor([[4, 5], [5, 6]])),
+        (torch.tensor([[2, 3, 4, 5], [0, 3, 4, 7]]), torch.tensor([[0, 1], [1, 2]])),
+    ]
+
+    def fixed_masker(batch_size: int, **_: object) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        assert batch_size == 2
+        return mask_groups
+
+    def ref_step() -> tuple[torch.Tensor, torch.Tensor]:
+        video = gpu_normalize_pixels(clips, img_size=16).permute(0, 2, 1, 3, 4).contiguous()
+        with torch.no_grad():
+            h = ema(video)
+        h_norm = F.layer_norm(h.float(), (h.size(-1),))
+        losses = []
+        for g, (ctx_idx, tgt_idx) in enumerate(mask_groups):
+            ctx = enc(video, mask_indices=ctx_idx)
+            tgt = gather_tokens(h_norm, tgt_idx).detach()
+            out = pred(ctx, ctx_idx, tgt_idx, mask_group=g)
+            losses.append(F.l1_loss(out.float(), tgt))
+        return h.detach().float().mean(dim=1), torch.stack(losses).mean()
+
+    tubelet_calls = 0
+
+    def _count_tubelet(_m: torch.nn.Module, _inp: object, _out: object) -> None:
+        nonlocal tubelet_calls
+        tubelet_calls += 1
+
+    def opt_step() -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal tubelet_calls
+        tubelet_calls = 0
+        hook = enc.tubelet_embed.register_forward_hook(_count_tubelet)
+        try:
+            loss, _, _, _, diag_emb, _ = mod.video_forward_loss(
+                clips_btchw=clips,
+                enc_run=enc,
+                pred_run=pred,
+                proj_run=None,
+                ema=ema,
+                objective=ema,
+                masker=fixed_masker,
+                mask_gen=torch.Generator().manual_seed(0),
+                img_size=16,
+                random_crop=False,
+                device=torch.device("cpu"),
+                amp_dtype=torch.float32,
+                use_amp=False,
+                reg_weight=0.0,
+            )
+        finally:
+            hook.remove()
+        return diag_emb, loss
+
+    params = [*enc.parameters(), *pred.parameters()]
+    check = check_step_equivalence(ref_step, opt_step, params, atol=1e-5, rtol=1e-4)
+    assert check.passed, (
+        f"Multi-group video step mismatch: out={check.max_output_delta}, "
+        f"loss={check.max_loss_delta}, grad={check.max_grad_delta}"
+    )
+    assert tubelet_calls == 1

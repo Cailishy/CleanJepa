@@ -39,9 +39,9 @@ Differences from the official code:
     * Runs single-device (CPU/CUDA/MPS) without mandatory multi-node DDP launcher plumbing.
   - **LeJEPA** (`galilai-group/lejepa`, Balestriero & LeCun, 2025):
     * Multi-view crops and color jitter run on-device in pure PyTorch (`MultiViewGenerator` via
-      `F.grid_sample`), with `local_size` defaulting to `global_size` so fixed-`pos_embed` ViTs
-      encode all views in one batched forward pass (official uses CPU torchvision transforms and
-      smaller local crop resolutions with interpolated `pos_embed`).
+      `F.grid_sample`), with `local_size` defaulting to `global_size` in the LeJEPA preset; when
+      `local_size` differs, `encode_multiview` groups views by resolution and `ViTEncoder`
+      bicubic-interpolates `pos_embed` (official uses CPU torchvision transforms).
     * Uses CleanJepa's 2-layer `MLPProjector` (`Linear -> BatchNorm1d -> GELU -> Linear`, plus
       `rep_relu` for `RDMReg`) on the encoder representation; downstream probing evaluates the
       encoder backbone.
@@ -50,11 +50,12 @@ Differences from the official code:
       scale factor when `weight = lambda / (1 - lambda)`).
     * Regularizer statistics are computed on the local batch (single-process loop).
   - **DINO** (`facebookresearch/dino`, Caron et al., 2021):
-    * Uses CleanJepa's 2-layer `MLPProjector` (`Linear -> BatchNorm1d -> GELU -> Linear`) rather
-      than DINO's 3-layer weight-normalized projection head, and keeps a constant `teacher_temp`
-      without a teacher-temperature warmup schedule.
-    * Uses on-device `MultiViewGenerator` crops at uniform `img_size` and a linear EMA momentum
-      schedule (`linear_ema_momentum`) for both encoder and projector targets.
+    * Uses CleanJepa's 2-layer BN-free L2-normalized cosine `MLPProjector` (`Linear -> GELU ->`
+      L2-normalized hidden/weight `Linear` with `bias=False`) rather than DINO's 3-layer projection
+      head, and keeps a constant `teacher_temp` without a teacher-temperature warmup schedule.
+    * Uses on-device `MultiViewGenerator` crops (`224x224` global, `96x96` local) with
+      resolution-grouped ViT encoding and a linear EMA momentum schedule (`linear_ema_momentum`)
+      for both encoder and projector targets.
 
 Examples:
   # I-JEPA ViT-B/16 on an ImageFolder dataset
@@ -101,6 +102,7 @@ from cleanjepa import (
     EMAEncoder,
     MLPProjector,
     PredictionRelation,
+    ViTEncoder,
     all_gather_with_grad,
     build_encoder,
     build_objective,
@@ -260,6 +262,8 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
             cfg.objective.extra.setdefault("teacher_temp", 0.04)
             cfg.objective.extra.setdefault("student_temp", 0.1)
             cfg.objective.extra.setdefault("center_momentum", 0.9)
+            cfg.objective.extra.setdefault("use_bn", False)
+            cfg.objective.extra.setdefault("cosine_out", True)
         default_proj_dim = cfg.predictor.pred_dim or cfg.encoder.embed_dim
         proj_dim = int(cfg.objective.extra.get("proj_dim", default_proj_dim))
         proj_hidden = int(cfg.objective.extra.get("proj_hidden_dim", cfg.predictor.mlp_dim))
@@ -304,6 +308,12 @@ def extract_images(batch: Any) -> torch.Tensor:
     return images
 
 
+def _encode_view_batch(enc_run: nn.Module, pixels: torch.Tensor, use_cls: bool) -> torch.Tensor:
+    if use_cls:
+        return enc_run(pixels, return_tokens="cls")  # (M, D_enc)
+    return enc_run(pixels, return_tokens="patches").mean(dim=1)  # (M, D_enc)
+
+
 def encode_multiview(
     enc_run: nn.Module,
     proj_run: nn.Module,
@@ -314,12 +324,19 @@ def encode_multiview(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Normalize, encode, and project multi-view batches into `(B, V, D_enc)` and `(B, V, D_proj)`.
 
+    When all views share one spatial resolution (e.g. `local_size == global_size == img_size`),
+    all views run in a single `(V * B, C, H, W)` forward pass. When views span multiple
+    resolutions and `enc_run` wraps a `ViTEncoder` whose `patch_size` divides every view's
+    `(H, W)`, views are grouped by spatial size for one batched `enc_run` call per distinct
+    resolution, restored to their original view order, and projected together in one `proj_run`
+    call. Non-ViT encoders fall back to resizing each view to `(img_size, img_size)`.
+
     Args:
-        enc_run: Online encoder (possibly compiled).
+        enc_run: Online or EMA encoder (possibly compiled or distributed-wrapped).
         proj_run: Projector module (or `nn.Identity()`).
         global_views: List of `Vg` float32 tensors of shape `(B, C, Hg, Wg)` in `[0, 1]`.
         local_views: List of `Vl` float32 tensors of shape `(B, C, Hl, Wl)` in `[0, 1]`.
-        img_size: Encoder input spatial size.
+        img_size: Fallback encoder input spatial size for non-ViT or non-divisible views.
         use_cls: Whether to read the CLS token (`"cls"`) or average patch tokens (`"patches"`).
 
     Returns:
@@ -330,17 +347,44 @@ def encode_multiview(
     num_views = len(all_views)
     batch_size = all_views[0].size(0)
 
-    if all(v.shape[-2:] == (img_size, img_size) for v in all_views):
+    raw_enc = unwrap_model(enc_run)
+    if isinstance(raw_enc, EMAEncoder):
+        raw_enc = unwrap_model(raw_enc.target)
+    multires_vit = isinstance(raw_enc, ViTEncoder) and all(
+        v.shape[-2] > 0
+        and v.shape[-1] > 0
+        and v.shape[-2] % raw_enc.patch_size == 0
+        and v.shape[-1] % raw_enc.patch_size == 0
+        for v in all_views
+    )
+
+    first_hw = all_views[0].shape[-2:]
+    same_size = all(v.shape[-2:] == first_hw for v in all_views)
+
+    if same_size and (first_hw == (img_size, img_size) or multires_vit):
         stacked = gpu_normalize_pixels(torch.cat(all_views, dim=0))  # (V * B, C, H, W)
+        feats = _encode_view_batch(enc_run, stacked, use_cls)  # (V * B, D_enc)
+    elif multires_vit:
+        groups: dict[tuple[int, int], list[int]] = {}
+        for idx, view in enumerate(all_views):
+            groups.setdefault((view.shape[-2], view.shape[-1]), []).append(idx)
+
+        ordered: dict[int, torch.Tensor] = {}
+        for indices in groups.values():
+            group_px = gpu_normalize_pixels(
+                torch.cat([all_views[i] for i in indices], dim=0)
+            )  # (G * B, C, H, W)
+            group_out = _encode_view_batch(enc_run, group_px, use_cls).reshape(
+                len(indices), batch_size, -1
+            )  # (G, B, D_enc)
+            for pos, view_idx in enumerate(indices):
+                ordered[view_idx] = group_out[pos]
+        feats = torch.cat([ordered[i] for i in range(num_views)], dim=0)  # (V * B, D_enc)
     else:
         stacked = torch.cat(
             [gpu_normalize_pixels(v, img_size=img_size) for v in all_views], dim=0
         )  # (V * B, C, img_size, img_size)
-
-    if use_cls:
-        feats = enc_run(stacked, return_tokens="cls")  # (V * B, D_enc)
-    else:
-        feats = enc_run(stacked, return_tokens="patches").mean(dim=1)  # (V * B, D_enc)
+        feats = _encode_view_batch(enc_run, stacked, use_cls)  # (V * B, D_enc)
 
     z = proj_run(feats)  # (V * B, D_proj)
     feats_views = feats.reshape(num_views, batch_size, -1).transpose(0, 1)  # (B, V, D_enc)
@@ -482,7 +526,14 @@ def dino_forward_loss(
     use_amp: bool,
     *,
     update_center: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, float]]:
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    dict[str, torch.Tensor],
+]:
     """Run one DINO multi-view self-distillation forward step via `PredictionRelation`.
 
     Uses `encode_once_and_gather` to encode all student views (`V_g + V_l`) once with autograd and
@@ -500,7 +551,7 @@ def dino_forward_loss(
         target="teacher_global_views",
         visibility="isolated",
         stop_gradient_target=True,
-        stat_axes=(0,),
+        stat_axes=(0, 1),
     )
     student_feats_holder: list[torch.Tensor] = []
 
@@ -532,7 +583,10 @@ def dino_forward_loss(
         )
 
     student_z, teacher_z = encoded[rel.name]
-    loss, extra_stats = objective(student_z, teacher_z, update_center=update_center)
+    assert rel.stat_axes is not None
+    loss, extra_stats = objective(
+        student_z, teacher_z, update_center=update_center, stat_axes=rel.stat_axes
+    )
     pred_loss = loss
     reg_loss = torch.zeros((), device=device, dtype=torch.float32)
 
@@ -805,6 +859,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                     proj_dim,
                     hidden_dim=proj_hidden,
                     relu_out=(cfg.objective.name == "rdmreg"),
+                    use_bn=bool(cfg.objective.extra.get("use_bn", not is_dino)),
+                    cosine_out=bool(cfg.objective.extra.get("cosine_out", is_dino)),
                 ).to(device)
             else:
                 raw_projector = nn.Identity().to(device)
@@ -867,6 +923,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             strategy=strategy,
             mp_dtype=mp_dtype,
             grad_checkpointing=grad_checkpointing,
+            static_graph=True,
             fp8=use_fp8,
             fp8_recipe=cfg.system.fp8_recipe,
         )
@@ -886,6 +943,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         projector: nn.Module | None = None
         if raw_projector is not None:
+            if (
+                distributed
+                and strategy == "ddp"
+                and any(
+                    isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d))
+                    for m in raw_projector.modules()
+                )
+            ):
+                raw_projector = nn.SyncBatchNorm.convert_sync_batchnorm(raw_projector)
             has_proj_params = any(p.requires_grad for p in raw_projector.parameters())
             projector = wrap_distributed(
                 raw_projector,
@@ -894,6 +960,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 strategy=strategy,
                 mp_dtype=mp_dtype,
                 grad_checkpointing=False,
+                static_graph=True,
             )
 
         trainable_modules: list[nn.Module] = [encoder]
@@ -1070,6 +1137,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                     elapsed = max(time.perf_counter() - t_window, 1e-6)
                     img_per_s = imgs_window / elapsed
                     diag = latent_diagnostics(diag_emb)
+                    logged_extra = {
+                        k: float(v.detach().item()) if isinstance(v, torch.Tensor) else float(v)
+                        for k, v in extra_stats.items()
+                    }
                     record: dict[str, object] = {
                         "epoch": epoch,
                         "step": global_step,
@@ -1084,7 +1155,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         "lr": lr,
                         "wd": wd,
                         "img_per_s": round(img_per_s, 1),
-                        **extra_stats,
+                        **logged_extra,
                     }
                     if momentum is not None:
                         record["momentum"] = momentum

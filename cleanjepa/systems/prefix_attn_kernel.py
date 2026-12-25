@@ -13,9 +13,10 @@ computing `K * (K - 1) * M^2` cross-branch tiles. On CUDA with Triton installed 
 `Dh in (16, 32, 64, 128)`, both forward and backward execute directly from `(B, H, C, Dh)` prefix
 tensors with zero `K`-way HBM expansion and zero atomic adds:
 - Forward streams prefix KV then own-branch KV in a single SRAM online-softmax pass, optionally
-  storing per-query FP32 logsumexp `lse` when gradients are enabled.
-- Backward launches up to three race-free kernels (`dq_b`, `dk_b/dv_b`, and `dk_p/dv_p`) selected
-  by `needs_input_grad`, accumulating shared prefix gradients across all `K` branches in SRAM.
+  storing per-query FP32 base-2 logsumexp `lse` when gradients are enabled.
+- Backward computes FP32 `delta` in SRAM and launches up to three race-free kernels (`dq_b`,
+  `dk_b/dv_b`, and `dk_p/dv_p`) selected by `needs_input_grad`, accumulating shared prefix
+  gradients across all `K` branches in SRAM.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from typing import Any
 
 import torch
 
+from cleanjepa.cost import TRITON_HEAD_DIMS
 from cleanjepa.systems._prefix_sdpa import _branch_prefix_attention_pytorch
 from cleanjepa.systems.sigreg_kernel import HAS_TRITON
 
@@ -37,32 +39,30 @@ else:  # pragma: no cover - CPU / non-Triton environments
 
 HAS_TRITON_BACKWARD: bool = HAS_TRITON
 
-_TRITON_HEAD_DIMS: tuple[int, ...] = (16, 32, 64, 128)
 _TRITON_DTYPES: tuple[torch.dtype, ...] = (torch.float16, torch.bfloat16, torch.float32)
+_LOG2E: float = 1.4426950408889634
 
 
 def _ensure_last_dim_contiguous(tensor: torch.Tensor) -> torch.Tensor:
     return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
 
 
-def _fwd_tile_config(dtype: torch.dtype, head_dim: int) -> tuple[int, int]:
-    """Select conservative forward `(BLOCK_M, BLOCK_N)` fitting shared memory across CUDA GPUs."""
-    if dtype == torch.float32 and head_dim == 128:
-        return 16, 16
-    if head_dim == 128:
-        return 32, 32
-    return 64, 32
-
-
-def _bwd_tile_config(dtype: torch.dtype, head_dim: int) -> tuple[int, int]:
-    """Select conservative backward `(BLOCK_M, BLOCK_N)` fitting shared memory across CUDA GPUs."""
+def _fwd_tile_config(dtype: torch.dtype, head_dim: int, branch_len: int) -> tuple[int, int]:
+    """Select forward `(BLOCK_M, BLOCK_N)` for FP32 safety and BF16/FP16 Tensor Cores."""
     if dtype == torch.float32:
-        if head_dim == 128:
-            return 16, 16
-        return 32, 32
+        return (16, 16) if head_dim == 128 else (64, 32)
+    if head_dim == 128:
+        return 64, 32
+    return (32, 64) if branch_len <= 32 else (64, 64)
+
+
+def _bwd_tile_config(dtype: torch.dtype, head_dim: int, branch_len: int) -> tuple[int, int]:
+    """Select backward `(BLOCK_M, BLOCK_N)` for FP32 safety and BF16/FP16 Tensor Cores."""
+    if dtype == torch.float32:
+        return (16, 16) if head_dim == 128 else (32, 32)
     if head_dim == 128:
         return 32, 32
-    return 64, 32
+    return (32, 64) if branch_len <= 32 else (64, 64)
 
 
 if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
@@ -70,7 +70,7 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
     @triton.jit
     def _branch_prefix_attn_fwd_kernel(
         q_b_ptr, k_p_ptr, v_p_ptr, k_b_ptr, v_b_ptr, out_ptr, lse_ptr,
-        sm_scale, num_branches, num_heads, prefix_len, branch_len,
+        qk_scale, num_branches, num_heads, prefix_len, branch_len,
         stride_qb, stride_qk, stride_qh, stride_qm,
         stride_kpb, stride_kph, stride_kpc,
         stride_vpb, stride_vph, stride_vpc,
@@ -86,7 +86,6 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         """Fused online-softmax attention streaming shared prefix KV then branch KV."""
         pid_m = tl.program_id(axis=0)
         pid_bkh = tl.program_id(axis=1).to(tl.int64)
-
         h = pid_bkh % num_heads
         bk = pid_bkh // num_heads
         k = bk % num_branches
@@ -94,10 +93,11 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
 
         m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         m_mask = m_offs < branch_len
+        m_i64 = m_offs.to(tl.int64)[:, None]
         d_offs = tl.arange(0, HEAD_DIM)
 
         q_base = b * stride_qb + k * stride_qk + h * stride_qh
-        q_ptrs = q_b_ptr + q_base + m_offs.to(tl.int64)[:, None] * stride_qm + d_offs[None, :]
+        q_ptrs = q_b_ptr + q_base + m_i64 * stride_qm + d_offs[None, :]
         q = tl.load(q_ptrs, mask=m_mask[:, None], other=0.0)
 
         m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
@@ -110,21 +110,17 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         for start_n in range(0, prefix_len, BLOCK_N):
             n_offs = start_n + tl.arange(0, BLOCK_N)
             n_mask = n_offs < prefix_len
-            kp_ptrs = (
-                k_p_ptr + kp_base + n_offs.to(tl.int64)[:, None] * stride_kpc + d_offs[None, :]
-            )
-            vp_ptrs = (
-                v_p_ptr + vp_base + n_offs.to(tl.int64)[:, None] * stride_vpc + d_offs[None, :]
-            )
+            n_i64 = n_offs.to(tl.int64)[:, None]
+            kp_ptrs = k_p_ptr + kp_base + n_i64 * stride_kpc + d_offs[None, :]
+            vp_ptrs = v_p_ptr + vp_base + n_i64 * stride_vpc + d_offs[None, :]
             k_tile = tl.load(kp_ptrs, mask=n_mask[:, None], other=0.0)
             v_tile = tl.load(vp_ptrs, mask=n_mask[:, None], other=0.0)
 
-            qk = tl.dot(q, tl.trans(k_tile), allow_tf32=False).to(tl.float32) * sm_scale
+            qk = tl.dot(q, tl.trans(k_tile), allow_tf32=False).to(tl.float32) * qk_scale
             qk = tl.where(n_mask[None, :], qk, float("-inf"))
-
             m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            p = tl.exp(qk - m_ij[:, None])
-            alpha = tl.exp(m_i - m_ij)
+            p = tl.math.exp2(qk - m_ij[:, None])
+            alpha = tl.math.exp2(m_i - m_ij)
             l_i = l_i * alpha + tl.sum(p, axis=1)
             acc = acc * alpha[:, None] + tl.dot(
                 p.to(v_tile.dtype), v_tile, allow_tf32=False
@@ -140,25 +136,21 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         for start_n in range(0, branch_end, BLOCK_N):
             n_offs = start_n + tl.arange(0, BLOCK_N)
             n_mask = n_offs < branch_len
-            kb_ptrs = (
-                k_b_ptr + kb_base + n_offs.to(tl.int64)[:, None] * stride_kbm + d_offs[None, :]
-            )
-            vb_ptrs = (
-                v_b_ptr + vb_base + n_offs.to(tl.int64)[:, None] * stride_vbm + d_offs[None, :]
-            )
+            n_i64 = n_offs.to(tl.int64)[:, None]
+            kb_ptrs = k_b_ptr + kb_base + n_i64 * stride_kbm + d_offs[None, :]
+            vb_ptrs = v_b_ptr + vb_base + n_i64 * stride_vbm + d_offs[None, :]
             k_tile = tl.load(kb_ptrs, mask=n_mask[:, None], other=0.0)
             v_tile = tl.load(vb_ptrs, mask=n_mask[:, None], other=0.0)
 
-            qk = tl.dot(q, tl.trans(k_tile), allow_tf32=False).to(tl.float32) * sm_scale
+            qk = tl.dot(q, tl.trans(k_tile), allow_tf32=False).to(tl.float32) * qk_scale
             if CAUSAL_BRANCHES:
                 valid = n_mask[None, :] & (n_offs[None, :] <= m_offs[:, None])
             else:
                 valid = n_mask[None, :]
             qk = tl.where(valid, qk, float("-inf"))
-
             m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            p = tl.exp(qk - m_ij[:, None])
-            alpha = tl.exp(m_i - m_ij)
+            p = tl.math.exp2(qk - m_ij[:, None])
+            alpha = tl.math.exp2(m_i - m_ij)
             l_i = l_i * alpha + tl.sum(p, axis=1)
             acc = acc * alpha[:, None] + tl.dot(
                 p.to(v_tile.dtype), v_tile, allow_tf32=False
@@ -167,18 +159,48 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
 
         out = acc / l_i[:, None]
         out_base = b * stride_ob + k * stride_ok + h * stride_oh
-        out_ptrs = out_ptr + out_base + m_offs.to(tl.int64)[:, None] * stride_om + d_offs[None, :]
+        out_ptrs = out_ptr + out_base + m_i64 * stride_om + d_offs[None, :]
         tl.store(out_ptrs, out.to(out_ptr.dtype.element_ty), mask=m_mask[:, None])
 
         if SAVE_LSE:
-            lse = m_i + tl.log(l_i)
-            lse_ptrs = lse_ptr + pid_bkh * branch_len + m_offs.to(tl.int64)
-            tl.store(lse_ptrs, lse, mask=m_mask)
+            lse = m_i + tl.math.log2(l_i)
+            tl.store(lse_ptr + pid_bkh * branch_len + m_offs.to(tl.int64), lse, mask=m_mask)
+
+    @triton.jit
+    def _branch_prefix_attn_bwd_delta_kernel(
+        out_ptr, do_ptr, delta_ptr,
+        num_branches, num_heads, branch_len,
+        stride_ob, stride_ok, stride_oh, stride_om,
+        stride_dob, stride_dok, stride_doh, stride_dom,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ) -> None:
+        """Compute FP32 `delta = sum_d(out * do)` directly in SRAM."""
+        pid_m = tl.program_id(axis=0)
+        pid_bkh = tl.program_id(axis=1).to(tl.int64)
+        h = pid_bkh % num_heads
+        bk = pid_bkh // num_heads
+        k = bk % num_branches
+        b = bk // num_branches
+
+        m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        m_mask = m_offs < branch_len
+        m_i64 = m_offs.to(tl.int64)[:, None]
+        d_offs = tl.arange(0, HEAD_DIM)
+
+        o_base = b * stride_ob + k * stride_ok + h * stride_oh
+        do_base = b * stride_dob + k * stride_dok + h * stride_doh
+        o_ptrs = out_ptr + o_base + m_i64 * stride_om + d_offs[None, :]
+        do_ptrs = do_ptr + do_base + m_i64 * stride_dom + d_offs[None, :]
+        o = tl.load(o_ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+        do = tl.load(do_ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+        delta = tl.sum(o * do, axis=1)
+        tl.store(delta_ptr + pid_bkh * branch_len + m_offs.to(tl.int64), delta, mask=m_mask)
 
     @triton.jit
     def _branch_prefix_attn_bwd_dq_kernel(
         q_b_ptr, k_p_ptr, v_p_ptr, k_b_ptr, v_b_ptr, do_b_ptr, lse_ptr, delta_ptr, dq_b_ptr,
-        sm_scale, num_branches, num_heads, prefix_len, branch_len,
+        sm_scale, qk_scale, num_branches, num_heads, prefix_len, branch_len,
         stride_qb, stride_qk, stride_qh, stride_qm,
         stride_kpb, stride_kph, stride_kpc,
         stride_vpb, stride_vph, stride_vpc,
@@ -194,7 +216,6 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         """Compute `dq_b` per `(m_block, b, k, h)` by streaming shared prefix KV then branch KV."""
         pid_m = tl.program_id(axis=0)
         pid_bkh = tl.program_id(axis=1).to(tl.int64)
-
         h = pid_bkh % num_heads
         bk = pid_bkh // num_heads
         k = bk % num_branches
@@ -202,20 +223,19 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
 
         m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         m_mask = m_offs < branch_len
+        m_i64 = m_offs.to(tl.int64)[:, None]
         d_offs = tl.arange(0, HEAD_DIM)
 
         q_base = b * stride_qb + k * stride_qk + h * stride_qh
-        q_ptrs = q_b_ptr + q_base + m_offs.to(tl.int64)[:, None] * stride_qm + d_offs[None, :]
-        q = tl.load(q_ptrs, mask=m_mask[:, None], other=0.0)
-
         do_base = b * stride_dob + k * stride_dok + h * stride_doh
-        do_ptrs = do_b_ptr + do_base + m_offs.to(tl.int64)[:, None] * stride_dom + d_offs[None, :]
+        q_ptrs = q_b_ptr + q_base + m_i64 * stride_qm + d_offs[None, :]
+        do_ptrs = do_b_ptr + do_base + m_i64 * stride_dom + d_offs[None, :]
+        q = tl.load(q_ptrs, mask=m_mask[:, None], other=0.0)
         do = tl.load(do_ptrs, mask=m_mask[:, None], other=0.0)
 
         ld_ptrs = pid_bkh * branch_len + m_offs.to(tl.int64)
         lse = tl.load(lse_ptr + ld_ptrs, mask=m_mask, other=0.0)
         delta = tl.load(delta_ptr + ld_ptrs, mask=m_mask, other=0.0)
-
         dq = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
 
         # Phase 1: shared prefix KV contribution.
@@ -224,18 +244,15 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         for start_n in range(0, prefix_len, BLOCK_N):
             n_offs = start_n + tl.arange(0, BLOCK_N)
             n_mask = n_offs < prefix_len
-            kp_ptrs = (
-                k_p_ptr + kp_base + n_offs.to(tl.int64)[:, None] * stride_kpc + d_offs[None, :]
-            )
-            vp_ptrs = (
-                v_p_ptr + vp_base + n_offs.to(tl.int64)[:, None] * stride_vpc + d_offs[None, :]
-            )
+            n_i64 = n_offs.to(tl.int64)[:, None]
+            kp_ptrs = k_p_ptr + kp_base + n_i64 * stride_kpc + d_offs[None, :]
+            vp_ptrs = v_p_ptr + vp_base + n_i64 * stride_vpc + d_offs[None, :]
             k_tile = tl.load(kp_ptrs, mask=n_mask[:, None], other=0.0)
             v_tile = tl.load(vp_ptrs, mask=n_mask[:, None], other=0.0)
 
-            qk = tl.dot(q, tl.trans(k_tile), allow_tf32=False).to(tl.float32) * sm_scale
+            qk = tl.dot(q, tl.trans(k_tile), allow_tf32=False).to(tl.float32) * qk_scale
             valid = m_mask[:, None] & n_mask[None, :]
-            p = tl.exp(tl.where(valid, qk - lse[:, None], float("-inf")))
+            p = tl.math.exp2(tl.where(valid, qk - lse[:, None], float("-inf")))
             dp = tl.dot(do, tl.trans(v_tile), allow_tf32=False).to(tl.float32)
             ds = p * (dp - delta[:, None])
             dq += tl.dot(ds.to(k_tile.dtype), k_tile, allow_tf32=False).to(tl.float32)
@@ -249,34 +266,31 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         for start_n in range(0, branch_end, BLOCK_N):
             n_offs = start_n + tl.arange(0, BLOCK_N)
             n_mask = n_offs < branch_len
-            kb_ptrs = (
-                k_b_ptr + kb_base + n_offs.to(tl.int64)[:, None] * stride_kbm + d_offs[None, :]
-            )
-            vb_ptrs = (
-                v_b_ptr + vb_base + n_offs.to(tl.int64)[:, None] * stride_vbm + d_offs[None, :]
-            )
+            n_i64 = n_offs.to(tl.int64)[:, None]
+            kb_ptrs = k_b_ptr + kb_base + n_i64 * stride_kbm + d_offs[None, :]
+            vb_ptrs = v_b_ptr + vb_base + n_i64 * stride_vbm + d_offs[None, :]
             k_tile = tl.load(kb_ptrs, mask=n_mask[:, None], other=0.0)
             v_tile = tl.load(vb_ptrs, mask=n_mask[:, None], other=0.0)
 
-            qk = tl.dot(q, tl.trans(k_tile), allow_tf32=False).to(tl.float32) * sm_scale
+            qk = tl.dot(q, tl.trans(k_tile), allow_tf32=False).to(tl.float32) * qk_scale
             if CAUSAL_BRANCHES:
                 valid = m_mask[:, None] & n_mask[None, :] & (n_offs[None, :] <= m_offs[:, None])
             else:
                 valid = m_mask[:, None] & n_mask[None, :]
-            p = tl.exp(tl.where(valid, qk - lse[:, None], float("-inf")))
+            p = tl.math.exp2(tl.where(valid, qk - lse[:, None], float("-inf")))
             dp = tl.dot(do, tl.trans(v_tile), allow_tf32=False).to(tl.float32)
             ds = p * (dp - delta[:, None])
             dq += tl.dot(ds.to(k_tile.dtype), k_tile, allow_tf32=False).to(tl.float32)
 
         dq = dq * sm_scale
         dq_base = b * stride_dqb + k * stride_dqk + h * stride_dqh
-        dq_ptrs = dq_b_ptr + dq_base + m_offs.to(tl.int64)[:, None] * stride_dqm + d_offs[None, :]
+        dq_ptrs = dq_b_ptr + dq_base + m_i64 * stride_dqm + d_offs[None, :]
         tl.store(dq_ptrs, dq.to(dq_b_ptr.dtype.element_ty), mask=m_mask[:, None])
 
     @triton.jit
     def _branch_prefix_attn_bwd_dkb_dvb_kernel(
         q_b_ptr, k_b_ptr, v_b_ptr, do_b_ptr, lse_ptr, delta_ptr, dk_b_ptr, dv_b_ptr,
-        sm_scale, num_branches, num_heads, branch_len,
+        sm_scale, qk_scale, num_branches, num_heads, branch_len,
         stride_qb, stride_qk, stride_qh, stride_qm,
         stride_kbb, stride_kbk, stride_kbh, stride_kbm,
         stride_vbb, stride_vbk, stride_vbh, stride_vbm,
@@ -291,7 +305,6 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         """Compute own-branch `(dk_b, dv_b)` per `(n_block, b, k, h)` with zero cross-branch I/O."""
         pid_n = tl.program_id(axis=0)
         pid_bkh = tl.program_id(axis=1).to(tl.int64)
-
         h = pid_bkh % num_heads
         bk = pid_bkh // num_heads
         k = bk % num_branches
@@ -299,18 +312,18 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
 
         n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         n_mask = n_offs < branch_len
+        n_i64 = n_offs.to(tl.int64)[:, None]
         d_offs = tl.arange(0, HEAD_DIM)
 
         kb_base = b * stride_kbb + k * stride_kbk + h * stride_kbh
         vb_base = b * stride_vbb + k * stride_vbk + h * stride_vbh
-        kb_ptrs = k_b_ptr + kb_base + n_offs.to(tl.int64)[:, None] * stride_kbm + d_offs[None, :]
-        vb_ptrs = v_b_ptr + vb_base + n_offs.to(tl.int64)[:, None] * stride_vbm + d_offs[None, :]
+        kb_ptrs = k_b_ptr + kb_base + n_i64 * stride_kbm + d_offs[None, :]
+        vb_ptrs = v_b_ptr + vb_base + n_i64 * stride_vbm + d_offs[None, :]
         k_tile = tl.load(kb_ptrs, mask=n_mask[:, None], other=0.0)
         v_tile = tl.load(vb_ptrs, mask=n_mask[:, None], other=0.0)
 
         dk = tl.zeros([BLOCK_N, HEAD_DIM], dtype=tl.float32)
         dv = tl.zeros([BLOCK_N, HEAD_DIM], dtype=tl.float32)
-
         q_base = b * stride_qb + k * stride_qk + h * stride_qh
         do_base = b * stride_dob + k * stride_dok + h * stride_doh
         ld_base = pid_bkh * branch_len
@@ -319,27 +332,24 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         for start_m in range(m_start, branch_len, BLOCK_M):
             m_offs = start_m + tl.arange(0, BLOCK_M)
             m_mask = m_offs < branch_len
+            m_i64 = m_offs.to(tl.int64)[:, None]
 
-            q_ptrs = q_b_ptr + q_base + m_offs.to(tl.int64)[:, None] * stride_qm + d_offs[None, :]
-            do_ptrs = (
-                do_b_ptr + do_base + m_offs.to(tl.int64)[:, None] * stride_dom + d_offs[None, :]
-            )
+            q_ptrs = q_b_ptr + q_base + m_i64 * stride_qm + d_offs[None, :]
+            do_ptrs = do_b_ptr + do_base + m_i64 * stride_dom + d_offs[None, :]
             q_tile = tl.load(q_ptrs, mask=m_mask[:, None], other=0.0)
             do_tile = tl.load(do_ptrs, mask=m_mask[:, None], other=0.0)
-
             ld_ptrs = ld_base + m_offs.to(tl.int64)
             lse = tl.load(lse_ptr + ld_ptrs, mask=m_mask, other=0.0)
             delta = tl.load(delta_ptr + ld_ptrs, mask=m_mask, other=0.0)
 
-            qk_t = tl.dot(k_tile, tl.trans(q_tile), allow_tf32=False).to(tl.float32) * sm_scale
+            qk_t = tl.dot(k_tile, tl.trans(q_tile), allow_tf32=False).to(tl.float32) * qk_scale
             if CAUSAL_BRANCHES:
                 valid = n_mask[:, None] & m_mask[None, :] & (m_offs[None, :] >= n_offs[:, None])
             else:
                 valid = n_mask[:, None] & m_mask[None, :]
-            p_t = tl.exp(tl.where(valid, qk_t - lse[None, :], float("-inf")))
+            p_t = tl.math.exp2(tl.where(valid, qk_t - lse[None, :], float("-inf")))
 
             dv += tl.dot(p_t.to(do_tile.dtype), do_tile, allow_tf32=False).to(tl.float32)
-
             dp_t = tl.dot(v_tile, tl.trans(do_tile), allow_tf32=False).to(tl.float32)
             ds_t = p_t * (dp_t - delta[None, :])
             dk += tl.dot(ds_t.to(q_tile.dtype), q_tile, allow_tf32=False).to(tl.float32)
@@ -347,19 +357,15 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         dk = dk * sm_scale
         dkb_base = b * stride_dkbb + k * stride_dkbk + h * stride_dkbh
         dvb_base = b * stride_dvbb + k * stride_dvbk + h * stride_dvbh
-        dkb_ptrs = (
-            dk_b_ptr + dkb_base + n_offs.to(tl.int64)[:, None] * stride_dkbm + d_offs[None, :]
-        )
-        dvb_ptrs = (
-            dv_b_ptr + dvb_base + n_offs.to(tl.int64)[:, None] * stride_dvbm + d_offs[None, :]
-        )
+        dkb_ptrs = dk_b_ptr + dkb_base + n_i64 * stride_dkbm + d_offs[None, :]
+        dvb_ptrs = dv_b_ptr + dvb_base + n_i64 * stride_dvbm + d_offs[None, :]
         tl.store(dkb_ptrs, dk.to(dk_b_ptr.dtype.element_ty), mask=n_mask[:, None])
         tl.store(dvb_ptrs, dv.to(dv_b_ptr.dtype.element_ty), mask=n_mask[:, None])
 
     @triton.jit
     def _branch_prefix_attn_bwd_dkp_dvp_kernel(
         q_b_ptr, k_p_ptr, v_p_ptr, do_b_ptr, lse_ptr, delta_ptr, dk_p_ptr, dv_p_ptr,
-        sm_scale, num_branches, num_heads, prefix_len, branch_len,
+        sm_scale, qk_scale, num_branches, num_heads, prefix_len, branch_len,
         stride_qb, stride_qk, stride_qh, stride_qm,
         stride_kpb, stride_kph, stride_kpc,
         stride_vpb, stride_vph, stride_vpc,
@@ -373,18 +379,18 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         """Accumulate shared-prefix `(dk_p, dv_p)` across all `K` branches in SRAM (race-free)."""
         pid_n = tl.program_id(axis=0)
         pid_bh = tl.program_id(axis=1).to(tl.int64)
-
         h = pid_bh % num_heads
         b = pid_bh // num_heads
 
         n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         n_mask = n_offs < prefix_len
+        n_i64 = n_offs.to(tl.int64)[:, None]
         d_offs = tl.arange(0, HEAD_DIM)
 
         kp_base = b * stride_kpb + h * stride_kph
         vp_base = b * stride_vpb + h * stride_vph
-        kp_ptrs = k_p_ptr + kp_base + n_offs.to(tl.int64)[:, None] * stride_kpc + d_offs[None, :]
-        vp_ptrs = v_p_ptr + vp_base + n_offs.to(tl.int64)[:, None] * stride_vpc + d_offs[None, :]
+        kp_ptrs = k_p_ptr + kp_base + n_i64 * stride_kpc + d_offs[None, :]
+        vp_ptrs = v_p_ptr + vp_base + n_i64 * stride_vpc + d_offs[None, :]
         k_tile = tl.load(kp_ptrs, mask=n_mask[:, None], other=0.0)
         v_tile = tl.load(vp_ptrs, mask=n_mask[:, None], other=0.0)
 
@@ -401,26 +407,21 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
             for start_m in range(0, branch_len, BLOCK_M):
                 m_offs = start_m + tl.arange(0, BLOCK_M)
                 m_mask = m_offs < branch_len
+                m_i64 = m_offs.to(tl.int64)[:, None]
 
-                q_ptrs = (
-                    q_b_ptr + q_base + m_offs.to(tl.int64)[:, None] * stride_qm + d_offs[None, :]
-                )
-                do_ptrs = (
-                    do_b_ptr + do_base + m_offs.to(tl.int64)[:, None] * stride_dom + d_offs[None, :]
-                )
+                q_ptrs = q_b_ptr + q_base + m_i64 * stride_qm + d_offs[None, :]
+                do_ptrs = do_b_ptr + do_base + m_i64 * stride_dom + d_offs[None, :]
                 q_tile = tl.load(q_ptrs, mask=m_mask[:, None], other=0.0)
                 do_tile = tl.load(do_ptrs, mask=m_mask[:, None], other=0.0)
-
                 ld_ptrs = ld_base + m_offs.to(tl.int64)
                 lse = tl.load(lse_ptr + ld_ptrs, mask=m_mask, other=0.0)
                 delta = tl.load(delta_ptr + ld_ptrs, mask=m_mask, other=0.0)
 
-                qk_t = tl.dot(k_tile, tl.trans(q_tile), allow_tf32=False).to(tl.float32) * sm_scale
+                qk_t = tl.dot(k_tile, tl.trans(q_tile), allow_tf32=False).to(tl.float32) * qk_scale
                 valid = n_mask[:, None] & m_mask[None, :]
-                p_t = tl.exp(tl.where(valid, qk_t - lse[None, :], float("-inf")))
+                p_t = tl.math.exp2(tl.where(valid, qk_t - lse[None, :], float("-inf")))
 
                 dv += tl.dot(p_t.to(do_tile.dtype), do_tile, allow_tf32=False).to(tl.float32)
-
                 dp_t = tl.dot(v_tile, tl.trans(do_tile), allow_tf32=False).to(tl.float32)
                 ds_t = p_t * (dp_t - delta[None, :])
                 dk += tl.dot(ds_t.to(q_tile.dtype), q_tile, allow_tf32=False).to(tl.float32)
@@ -432,12 +433,8 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         dk = dk * sm_scale
         dkp_base = b * stride_dkpb + h * stride_dkph
         dvp_base = b * stride_dvpb + h * stride_dvph
-        dkp_ptrs = (
-            dk_p_ptr + dkp_base + n_offs.to(tl.int64)[:, None] * stride_dkpc + d_offs[None, :]
-        )
-        dvp_ptrs = (
-            dv_p_ptr + dvp_base + n_offs.to(tl.int64)[:, None] * stride_dvpc + d_offs[None, :]
-        )
+        dkp_ptrs = dk_p_ptr + dkp_base + n_i64 * stride_dkpc + d_offs[None, :]
+        dvp_ptrs = dv_p_ptr + dvp_base + n_i64 * stride_dvpc + d_offs[None, :]
         tl.store(dkp_ptrs, dk.to(dk_p_ptr.dtype.element_ty), mask=n_mask[:, None])
         tl.store(dvp_ptrs, dv.to(dv_p_ptr.dtype.element_ty), mask=n_mask[:, None])
 
@@ -463,27 +460,19 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         lse_arg = (
             lse if lse is not None else torch.empty(0, device=q_b.device, dtype=torch.float32)
         )
-        sm_scale = 1.0 / math.sqrt(Dh)
-        block_m, block_n = _fwd_tile_config(q_b.dtype, Dh)
+        qk_scale = (1.0 / math.sqrt(Dh)) * _LOG2E
+        block_m, block_n = _fwd_tile_config(q_b.dtype, Dh, M)
 
         grid = (triton.cdiv(M, block_m), B * K * H)
         with torch.cuda.device(q_b.device):
             _branch_prefix_attn_fwd_kernel[grid](
                 q_b, k_p, v_p, k_b, v_b, out, lse_arg,
-                sm_scale, K, H, C, M,
-                *q_b.stride()[:4],
-                *k_p.stride()[:3],
-                *v_p.stride()[:3],
-                *k_b.stride()[:4],
-                *v_b.stride()[:4],
-                *out.stride()[:4],
-                HEAD_DIM=Dh,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
-                CAUSAL_BRANCHES=causal_branches,
-                SAVE_LSE=save_lse,
-                num_warps=4,
-                num_stages=2,
+                qk_scale, K, H, C, M,
+                *q_b.stride()[:4], *k_p.stride()[:3], *v_p.stride()[:3],
+                *k_b.stride()[:4], *v_b.stride()[:4], *out.stride()[:4],
+                HEAD_DIM=Dh, BLOCK_M=block_m, BLOCK_N=block_n,
+                CAUSAL_BRANCHES=causal_branches, SAVE_LSE=save_lse,
+                num_warps=4, num_stages=2,
             )
         return out, lse
 
@@ -503,12 +492,14 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         """Launch only the required zero-expansion Triton backward kernels."""
         need_qb, need_kp, need_vp, need_kb, need_vb = needs_input_grad
         grad_o = _ensure_last_dim_contiguous(grad_out.to(q_b.dtype))
-        delta = (grad_o.float() * out.float()).sum(dim=-1).contiguous()
 
         B, K, H, M, Dh = q_b.shape
         C = k_p.size(2)
         sm_scale = 1.0 / math.sqrt(Dh)
-        block_m, block_n = _bwd_tile_config(q_b.dtype, Dh)
+        qk_scale = sm_scale * _LOG2E
+        block_m, block_n = _bwd_tile_config(q_b.dtype, Dh, M)
+        dkb_block_n = min(block_n, 32) if M <= 32 else block_n
+        delta_bm = 32 if M <= 32 else 64
 
         dq_b: torch.Tensor | None = None
         dk_p: torch.Tensor | None = None
@@ -517,24 +508,23 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         dv_b: torch.Tensor | None = None
 
         with torch.cuda.device(q_b.device):
+            delta = torch.empty((B, K, H, M), device=q_b.device, dtype=torch.float32)
+            _branch_prefix_attn_bwd_delta_kernel[(triton.cdiv(M, delta_bm), B * K * H)](
+                out, grad_o, delta, K, H, M,
+                *out.stride()[:4], *grad_o.stride()[:4],
+                HEAD_DIM=Dh, BLOCK_M=delta_bm, num_warps=4,
+            )
+
             if need_qb:
                 dq_b = torch.empty((B, K, H, M, Dh), device=q_b.device, dtype=q_b.dtype)
                 _branch_prefix_attn_bwd_dq_kernel[(triton.cdiv(M, block_m), B * K * H)](
                     q_b, k_p, v_p, k_b, v_b, grad_o, lse, delta, dq_b,
-                    sm_scale, K, H, C, M,
-                    *q_b.stride()[:4],
-                    *k_p.stride()[:3],
-                    *v_p.stride()[:3],
-                    *k_b.stride()[:4],
-                    *v_b.stride()[:4],
-                    *grad_o.stride()[:4],
-                    *dq_b.stride()[:4],
-                    HEAD_DIM=Dh,
-                    BLOCK_M=block_m,
-                    BLOCK_N=block_n,
-                    CAUSAL_BRANCHES=causal_branches,
-                    num_warps=4,
-                    num_stages=2,
+                    sm_scale, qk_scale, K, H, C, M,
+                    *q_b.stride()[:4], *k_p.stride()[:3], *v_p.stride()[:3],
+                    *k_b.stride()[:4], *v_b.stride()[:4],
+                    *grad_o.stride()[:4], *dq_b.stride()[:4],
+                    HEAD_DIM=Dh, BLOCK_M=block_m, BLOCK_N=block_n,
+                    CAUSAL_BRANCHES=causal_branches, num_warps=4, num_stages=2,
                 )
 
             if need_kp or need_vp:
@@ -542,18 +532,11 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
                 dv_p_buf = torch.empty((B, H, C, Dh), device=q_b.device, dtype=v_p.dtype)
                 _branch_prefix_attn_bwd_dkp_dvp_kernel[(triton.cdiv(C, block_n), B * H)](
                     q_b, k_p, v_p, grad_o, lse, delta, dk_p_buf, dv_p_buf,
-                    sm_scale, K, H, C, M,
-                    *q_b.stride()[:4],
-                    *k_p.stride()[:3],
-                    *v_p.stride()[:3],
-                    *grad_o.stride()[:4],
-                    *dk_p_buf.stride()[:3],
-                    *dv_p_buf.stride()[:3],
-                    HEAD_DIM=Dh,
-                    BLOCK_M=block_m,
-                    BLOCK_N=block_n,
-                    num_warps=4,
-                    num_stages=2,
+                    sm_scale, qk_scale, K, H, C, M,
+                    *q_b.stride()[:4], *k_p.stride()[:3], *v_p.stride()[:3],
+                    *grad_o.stride()[:4], *dk_p_buf.stride()[:3], *dv_p_buf.stride()[:3],
+                    HEAD_DIM=Dh, BLOCK_M=block_m, BLOCK_N=block_n,
+                    num_warps=4, num_stages=2,
                 )
                 dk_p = dk_p_buf if need_kp else None
                 dv_p = dv_p_buf if need_vp else None
@@ -561,21 +544,13 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
             if need_kb or need_vb:
                 dk_b_buf = torch.empty((B, K, H, M, Dh), device=q_b.device, dtype=k_b.dtype)
                 dv_b_buf = torch.empty((B, K, H, M, Dh), device=q_b.device, dtype=v_b.dtype)
-                _branch_prefix_attn_bwd_dkb_dvb_kernel[(triton.cdiv(M, block_n), B * K * H)](
+                _branch_prefix_attn_bwd_dkb_dvb_kernel[(triton.cdiv(M, dkb_block_n), B * K * H)](
                     q_b, k_b, v_b, grad_o, lse, delta, dk_b_buf, dv_b_buf,
-                    sm_scale, K, H, M,
-                    *q_b.stride()[:4],
-                    *k_b.stride()[:4],
-                    *v_b.stride()[:4],
-                    *grad_o.stride()[:4],
-                    *dk_b_buf.stride()[:4],
-                    *dv_b_buf.stride()[:4],
-                    HEAD_DIM=Dh,
-                    BLOCK_M=block_m,
-                    BLOCK_N=block_n,
-                    CAUSAL_BRANCHES=causal_branches,
-                    num_warps=4,
-                    num_stages=2,
+                    sm_scale, qk_scale, K, H, M,
+                    *q_b.stride()[:4], *k_b.stride()[:4], *v_b.stride()[:4],
+                    *grad_o.stride()[:4], *dk_b_buf.stride()[:4], *dv_b_buf.stride()[:4],
+                    HEAD_DIM=Dh, BLOCK_M=block_m, BLOCK_N=dkb_block_n,
+                    CAUSAL_BRANCHES=causal_branches, num_warps=4, num_stages=2,
                 )
                 dk_b = dk_b_buf if need_kb else None
                 dv_b = dv_b_buf if need_vb else None
@@ -682,7 +657,7 @@ def supports_branch_prefix_triton(
         HAS_TRITON
         and dev.type == "cuda"
         and prefix_len > 0
-        and head_dim in _TRITON_HEAD_DIMS
+        and head_dim in TRITON_HEAD_DIMS
         and dtype in _TRITON_DTYPES
     )
 

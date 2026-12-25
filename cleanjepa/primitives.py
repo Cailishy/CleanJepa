@@ -71,18 +71,10 @@ def _resolve_shared_prefix_backend(
         has_triton = HAS_TRITON
         has_triton_backward = HAS_TRITON_BACKWARD
     return select_shared_prefix_backend(
-        batch_size=batch_size,
-        prefix_len=prefix_len,
-        branch_len=branch_len,
-        num_branches=num_branches,
-        dim=dim,
-        num_heads=num_heads,
-        is_cuda=is_cuda,
-        has_triton=has_triton,
-        grad_enabled=torch.is_grad_enabled(),
-        causal=causal,
-        bytes_per_elem=bytes_per_elem,
-        has_triton_backward=has_triton_backward,
+        batch_size=batch_size, prefix_len=prefix_len, branch_len=branch_len,
+        num_branches=num_branches, dim=dim, num_heads=num_heads, is_cuda=is_cuda,
+        has_triton=has_triton, grad_enabled=torch.is_grad_enabled(), causal=causal,
+        bytes_per_elem=bytes_per_elem, has_triton_backward=has_triton_backward,
     ).backend
 
 
@@ -114,16 +106,8 @@ def _dispatch_branch_prefix_attention(
         return torch.empty_like(q_b)
 
     resolved = _resolve_shared_prefix_backend(
-        backend,
-        batch_size=B,
-        prefix_len=C,
-        num_branches=K,
-        branch_len=M,
-        dim=H * Dh,
-        num_heads=H,
-        is_cuda=q_b.is_cuda,
-        causal=causal_branches,
-        bytes_per_elem=q_b.element_size(),
+        backend, batch_size=B, prefix_len=C, num_branches=K, branch_len=M, dim=H * Dh,
+        num_heads=H, is_cuda=q_b.is_cuda, causal=causal_branches, bytes_per_elem=q_b.element_size(),
     )
     if resolved == "packed" and C > 0:
         KM = K * M
@@ -156,16 +140,8 @@ def _shared_prefix_sdpa_unchecked(
     B, H, C, Dh = q_prefix.shape
     K, M = q_branches.size(1), q_branches.size(3)
     resolved = _resolve_shared_prefix_backend(
-        backend,
-        batch_size=B,
-        prefix_len=C,
-        num_branches=K,
-        branch_len=M,
-        dim=H * Dh,
-        num_heads=H,
-        is_cuda=q_prefix.is_cuda,
-        causal=causal_branches,
-        bytes_per_elem=q_prefix.element_size(),
+        backend, batch_size=B, prefix_len=C, num_branches=K, branch_len=M, dim=H * Dh, num_heads=H,
+        is_cuda=q_prefix.is_cuda, causal=causal_branches, bytes_per_elem=q_prefix.element_size(),
     )
     if resolved == "packed" and B > 0 and C > 0 and K > 0 and M > 0:
         KM = K * M
@@ -205,21 +181,19 @@ def shared_prefix_sdpa(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact shared-prefix attention for one prefix and `K` independent branches.
 
-    Supports three concrete backends (selected automatically when `backend="auto"`):
+    Supports three concrete backends (selected via `select_shared_prefix_backend` when
+    `backend="auto"`):
     - `"packed"`: single fused SDPA over `[prefix, branch_0, ..., branch_{K-1}]` with
-      `visibility_attention_mask` (zero `K`-way KV expansion; fastest for `C + KM <= 768`).
+      `visibility_attention_mask` (zero `K`-way KV expansion for moderate sequence lengths and
+      attention overhead).
     - `"sdpa"`: two-phase `O(C^2 + K(CM + M^2))` pure-PyTorch SDPA avoiding `K(K - 1)M^2`
-      cross-branch tiles when `C + KM` is large.
-    - `"triton"`: two-phase attention using the optional zero-expansion Triton CUDA kernel
-      (falls back to `"sdpa"` when Triton/CUDA is unavailable or `Dh` is outside `(16, 32, 64, 128)`).
+      cross-branch tiles on larger shapes.
+    - `"triton"`: two-phase attention using the optional zero-expansion Triton CUDA forward and
+      backward kernels (falls back to `"sdpa"` when unsupported by `supports_branch_prefix_triton`).
 
     Args:
-        q_prefix: `(B, H, C, Dh)` shared prefix queries.
-        k_prefix: `(B, H, C, Dh)` shared prefix keys.
-        v_prefix: `(B, H, C, Dh)` shared prefix values.
-        q_branches: `(B, K, H, M, Dh)` branch queries.
-        k_branches: `(B, K, H, M, Dh)` branch keys.
-        v_branches: `(B, K, H, M, Dh)` branch values.
+        q_prefix, k_prefix, v_prefix: `(B, H, C, Dh)` shared prefix Q/K/V tensors.
+        q_branches, k_branches, v_branches: `(B, K, H, M, Dh)` branch Q/K/V tensors.
         causal_prefix: Apply causal masking within prefix self-attention.
         causal_branches: Apply causal masking within each branch (prefix remains fully visible).
         backend: `"auto"`, `"packed"`, `"sdpa"`, or `"triton"`.
@@ -418,8 +392,8 @@ def execute_branch_transformer(
 
     Dispatches purely from task semantics (`visibility`, `context_reads_target`, or `plan`):
     - `not context_reads_target` and `visibility in ("isolated", "causal")`: shared-prefix
-      (`"packed"`, `"sdpa"`, or `"triton"`; `"auto"` picks `"packed"` when `C > 0, K > 1, C+KM<=768`,
-      `"triton"` under `no_grad` on CUDA when larger, else `"sdpa"`). Skips dead final prefix work.
+      (`"packed"`, `"sdpa"`, or `"triton"`, with `"auto"` delegating to
+      `select_shared_prefix_backend`). Skips dead final prefix work when enabled.
     - `context_reads_target` and `visibility == "isolated"`: folded-batch `(B * K, C + M, D)`.
     - `visibility == "full"`: joint `(B, C + K * M, D)` sliced back to `(B, K, M, D)`.
 
@@ -498,15 +472,8 @@ def execute_branch_transformer(
         if D % first_heads != 0:
             raise ValueError(f"Embedding dim {D} must be divisible by heads {first_heads}.")
         resolved_backend = _resolve_shared_prefix_backend(
-            backend,
-            batch_size=B,
-            prefix_len=C,
-            num_branches=K,
-            branch_len=M,
-            dim=D,
-            num_heads=first_heads,
-            is_cuda=prefix.is_cuda,
-            causal=causal_branches,
+            backend, batch_size=B, prefix_len=C, num_branches=K, branch_len=M, dim=D,
+            num_heads=first_heads, is_cuda=prefix.is_cuda, causal=causal_branches,
             bytes_per_elem=prefix.element_size(),
         )
         flat_b = branches.reshape(B, KM, D)
@@ -530,9 +497,10 @@ def execute_branch_transformer(
                     .reshape(B, L, 3, heads, dh).permute(2, 0, 3, 1, 4).unbind(0)
                 )
                 q_p, k_p, v_p = q_all[:, :, :C], k_all[:, :, :C], v_all[:, :, :C]
-                q_b = q_all[:, :, C:].reshape(B, heads, K, M, dh).transpose(1, 2)
-                k_b = k_all[:, :, C:].reshape(B, heads, K, M, dh).transpose(1, 2)
-                v_b = v_all[:, :, C:].reshape(B, heads, K, M, dh).transpose(1, 2)
+                q_b, k_b, v_b = (
+                    t[:, :, C:].reshape(B, heads, K, M, dh).transpose(1, 2)
+                    for t in (q_all, k_all, v_all)
+                )
                 if layer_idx == num_blocks - 1 and skip_final:
                     attn_b = _dispatch_branch_prefix_attention(
                         q_b, k_p, v_p, k_b, v_b,
@@ -743,7 +711,7 @@ def encode_once_and_gather(
         if isinstance(relations, PredictionGraph)
         else PredictionGraph(tuple(relations))
     )
-    reuse = analyze_reuse(graph)
+    reuse = analyze_reuse(graph, include_plans=False)
 
     encoded: dict[str, torch.Tensor] = {}
     for node in reuse.encode_order:

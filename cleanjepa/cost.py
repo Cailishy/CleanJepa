@@ -32,9 +32,10 @@ VALID_COST_STRATEGIES: tuple[str, ...] = (
     "shared_prefix",
 )
 
-_PACKED_MAX_SEQ_LEN: int = 768
-_PACKED_MAX_OVERHEAD_RATIO: float = 2.5
-_TRITON_HEAD_DIMS: tuple[int, ...] = (16, 32, 64, 128)
+_PACKED_MAX_SEQ_LEN: int = 2592
+_PACKED_MAX_OVERHEAD_RATIO: float = 4.0
+_SDPA_MAX_KV_EXPANSION_BYTES: int = 512 * 1024 * 1024
+TRITON_HEAD_DIMS: tuple[int, ...] = (16, 32, 64, 128)
 
 
 def _shared_prefix_attn_pairs(
@@ -392,7 +393,8 @@ def select_shared_prefix_backend(
         has_triton: Whether the Triton shared-prefix kernel is available.
         grad_enabled: Whether autograd is active for the call.
         causal: Whether prefix and branch self-attention are causal triangles.
-        bytes_per_elem: Bytes per KV tensor element (`2` for BF16/FP16, `4` for FP32).
+        bytes_per_elem: Bytes per KV tensor element (`2` for BF16/FP16, `4` for FP32; Triton
+            eligibility requires `2` or `4`).
         memory_budget_bytes: Optional upper bound (> 0) on `"sdpa"` prefix KV expansion bytes.
         has_triton_backward: Whether the Triton backend supports backward pass under autograd.
 
@@ -433,7 +435,8 @@ def select_shared_prefix_backend(
         and has_triton
         and prefix_len > 0
         and num_branches > 1
-        and head_dim in _TRITON_HEAD_DIMS
+        and head_dim in TRITON_HEAD_DIMS
+        and bytes_per_elem in (2, 4)
         and (not grad_enabled or has_triton_backward)
     )
 
@@ -449,7 +452,9 @@ def select_shared_prefix_backend(
         and packed_overhead_ratio <= _PACKED_MAX_OVERHEAD_RATIO
     ):
         backend, reason = "packed", "small_packed_zero_expansion"
-    elif triton_eligible:
+    elif triton_eligible and (
+        not grad_enabled or kv_expansion_bytes >= _SDPA_MAX_KV_EXPANSION_BYTES
+    ):
         backend, reason = "triton", "large_seq_triton_zero_expansion"
     else:
         backend, reason = "sdpa", "large_seq_split_sdpa"

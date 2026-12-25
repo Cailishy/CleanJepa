@@ -539,3 +539,53 @@ def test_validate_pretrain_resume_dataset_fingerprint_and_legacy():
         10,
         None,
     )
+
+
+def test_wrap_distributed_ddp_static_graph(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cleanjepa.training import wrap_distributed
+
+    calls: list[dict[str, object]] = []
+
+    def _fake_ddp(
+        module: torch.nn.Module,
+        *,
+        device_ids: list[int] | None = None,
+        find_unused_parameters: bool = False,
+        static_graph: bool = False,
+    ) -> torch.nn.Module:
+        calls.append(
+            {
+                "module": module,
+                "device_ids": device_ids,
+                "find_unused_parameters": find_unused_parameters,
+                "static_graph": static_graph,
+            }
+        )
+        return module
+
+    monkeypatch.setattr(torch.nn.parallel, "DistributedDataParallel", _fake_ddp)
+    layer = torch.nn.Linear(4, 4)
+
+    wrap_distributed(layer, device=torch.device("cpu"), distributed=True, strategy="ddp")
+    wrap_distributed(
+        layer,
+        device=torch.device("cpu"),
+        distributed=True,
+        strategy="ddp",
+        static_graph=True,
+        find_unused_parameters=True,
+    )
+
+    assert len(calls) == 2
+    assert calls[0] == {
+        "module": layer,
+        "device_ids": None,
+        "find_unused_parameters": False,
+        "static_graph": False,
+    }
+    assert calls[1] == {
+        "module": layer,
+        "device_ids": None,
+        "find_unused_parameters": True,
+        "static_graph": True,
+    }

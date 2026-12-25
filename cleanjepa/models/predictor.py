@@ -27,29 +27,56 @@ def rep_relu(x: torch.Tensor) -> torch.Tensor:
 
 
 class MLPProjector(nn.Module):
-    """Two-layer MLP projector with BatchNorm1d (prevents LayerNorm from blocking SIGReg).
+    """Two-layer MLP projector with optional BatchNorm1d and cosine-normalized prototype output.
 
     Args:
-        act: Hidden activation, "gelu" (as in LeWM) or "silu" (the CleanJepa default before v0.2).
+        input_dim: Input feature dimension.
+        output_dim: Output projection dimension.
+        hidden_dim: Hidden layer width.
+        relu_out: Apply `rep_relu` to projector outputs (Rectified LpJEPA / RDMReg).
+        act: Hidden activation, `"gelu"` (as in LeWM) or `"silu"` (CleanJepa default before v0.2).
+        use_bn: Include `BatchNorm1d` between the first linear layer and activation (default True;
+            set False for BN-free ViT DINO heads as in Caron et al., 2021).
+        cosine_out: L2-normalize hidden features and final linear weight rows with `bias=False` so
+            prototype logits lie in `[-1, 1]` (Caron et al., 2021).
     """
 
     def __init__(
-        self, input_dim: int, output_dim: int, hidden_dim: int = 2048, relu_out: bool = False, act: str = "gelu"
+        self,
+        input_dim: int,
+        output_dim: int,
+        hidden_dim: int = 2048,
+        relu_out: bool = False,
+        act: str = "gelu",
+        use_bn: bool = True,
+        cosine_out: bool = False,
     ):
         super().__init__()
         if act not in ("gelu", "silu"):
             raise ValueError(f"Unsupported act={act!r}")
-        self.net = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.BatchNorm1d(hidden_dim),
-            nn.GELU() if act == "gelu" else nn.SiLU(),
-            nn.Linear(hidden_dim, output_dim),
-        )
+        layers: list[nn.Module] = [nn.Linear(input_dim, hidden_dim)]
+        if use_bn:
+            layers.append(nn.BatchNorm1d(hidden_dim))
+        layers.append(nn.GELU() if act == "gelu" else nn.SiLU())
+        layers.append(nn.Linear(hidden_dim, output_dim, bias=not cosine_out))
+        self.net = nn.Sequential(*layers)
         self.relu_out = relu_out
+        self.use_bn = use_bn
+        self.cosine_out = cosine_out
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape[:-1]
-        y = self.net(x.reshape(-1, x.size(-1))).reshape(*orig_shape, -1)
+        h = x.reshape(-1, x.size(-1))
+        if self.cosine_out:
+            layers = tuple(self.net)
+            for layer in layers[:-1]:
+                h = layer(h)
+            last = layers[-1]
+            assert isinstance(last, nn.Linear)
+            y = F.linear(F.normalize(h, dim=-1), F.normalize(last.weight, dim=-1))
+        else:
+            y = self.net(h)
+        y = y.reshape(*orig_shape, -1)
         return rep_relu(y) if self.relu_out else y
 
 

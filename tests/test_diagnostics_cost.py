@@ -93,6 +93,8 @@ def test_gradient_norms_exact_l2_and_deduplication() -> None:
     assert norms["frozen"] == 0.0
     # Shared parameter between "a" and "a_alias" is counted once: sqrt(5^2 + 12^2) = 13.0.
     assert norms["total"] == pytest.approx(13.0, abs=1e-6)
+    assert gradient_norms({}) == {"total": 0.0}
+    assert gradient_norms({"frozen": frozen}) == {"frozen": 0.0, "total": 0.0}
 
 
 def test_step_profiler_and_transformer_cost_model() -> None:
@@ -440,22 +442,23 @@ def test_select_shared_prefix_backend_hand_computed_and_sweeps() -> None:
     assert sel.packed_overhead_ratio == pytest.approx(67600.0 / 51984.0)
     assert sel.kv_expansion_bytes == 9633792
 
-    # Sequence-length threshold boundary: C + K*M = 768 stays packed; 769 leaves packed.
+    # Sequence-length threshold boundary: C + K*M = 2592 stays packed; 2593 leaves packed.
     at_limit = select_shared_prefix_backend(
-        2, 512, 64, 4, 256, 4, is_cuda=True, has_triton=True, grad_enabled=False
+        2, 1568, 256, 4, 256, 4, is_cuda=True, has_triton=True, grad_enabled=False
     )
-    assert at_limit.packed_attn_pairs == pytest.approx(589824.0)
-    assert at_limit.split_attn_pairs == pytest.approx(409600.0)
-    assert at_limit.packed_overhead_ratio == pytest.approx(1.44)
+    assert at_limit.packed_attn_pairs == pytest.approx(6718464.0)
+    assert at_limit.split_attn_pairs == pytest.approx(4326400.0)
+    assert at_limit.packed_overhead_ratio == pytest.approx(6718464.0 / 4326400.0)
     assert at_limit.backend == "packed" and at_limit.reason == "small_packed_zero_expansion"
 
     over_limit = select_shared_prefix_backend(
-        2, 513, 64, 4, 256, 4, is_cuda=True, has_triton=True, grad_enabled=False
+        2, 1569, 256, 4, 256, 4, is_cuda=True, has_triton=True, grad_enabled=False
     )
     assert over_limit.backend == "triton" and over_limit.reason == "large_seq_triton_zero_expansion"
 
-    # Sweep K (B=4, C=64, M=32, D=256, H=4 fixed): ratio and KV expansion grow monotonically.
-    k_results = [select_shared_prefix_backend(4, 64, 32, k, 256, 4) for k in (2, 4, 8, 16)]
+    # Sweep K (B=4, C=64, M=32, D=256, H=4 fixed): ratio and KV expansion grow monotonically;
+    # K=8 stays packed (ratio 3.57x <= 4.0x) while K=10 crosses 4.0x (4.24x) to split SDPA.
+    k_results = [select_shared_prefix_backend(4, 64, 32, k, 256, 4) for k in (2, 8, 10, 16)]
     assert [r.backend for r in k_results] == ["packed", "packed", "sdpa", "sdpa"]
     assert all(
         a.packed_overhead_ratio < b.packed_overhead_ratio
@@ -466,8 +469,8 @@ def test_select_shared_prefix_backend_hand_computed_and_sweeps() -> None:
         for a, b in zip(k_results[:-1], k_results[1:], strict=True)
     )
 
-    # Sweep M (B=4, C=32, K=8, D=256, H=4 fixed): overhead ratio > 2.5 switches off packed even
-    # when C + K*M <= 768.
+    # Sweep M (B=4, C=32, K=8, D=256, H=4 fixed): overhead ratio > 4.0 switches off packed even
+    # when C + K*M <= 2592.
     m_small = select_shared_prefix_backend(4, 32, 4, 8, 256, 4)
     assert m_small.packed_attn_pairs == pytest.approx(4096.0)
     assert m_small.split_attn_pairs == pytest.approx(2176.0)
@@ -479,43 +482,88 @@ def test_select_shared_prefix_backend_hand_computed_and_sweeps() -> None:
     assert m_large.packed_overhead_ratio == pytest.approx(82944.0 / 17408.0)
     assert m_large.backend == "sdpa" and m_large.reason == "large_seq_split_sdpa"
 
-    # Sweep C (B=4, M=32, K=4, D=256, H=4 fixed): tiny C -> high ratio ("sdpa"), medium C ->
-    # "packed", large C -> seq > 768 ("sdpa").
-    c_tiny = select_shared_prefix_backend(4, 4, 32, 4, 256, 4)
-    c_mid = select_shared_prefix_backend(4, 128, 32, 4, 256, 4)
-    c_big = select_shared_prefix_backend(4, 700, 32, 4, 256, 4)
+    # Sweep C (B=4, M=32, K=8, D=256, H=4 fixed): tiny C -> high ratio ("sdpa"), medium C ->
+    # "packed", large C -> seq > 2592 ("sdpa").
+    c_tiny = select_shared_prefix_backend(4, 4, 32, 8, 256, 4)
+    c_mid = select_shared_prefix_backend(4, 256, 32, 8, 256, 4)
+    c_big = select_shared_prefix_backend(4, 2400, 32, 8, 256, 4)
     assert (c_tiny.backend, c_mid.backend, c_big.backend) == ("sdpa", "packed", "sdpa")
 
     # Causal attention halves prefix/branch self-attention in split_pairs, raising overhead ratio
-    # and flipping C=100, M=40, K=4 from packed (2.086x) to split (2.793x).
-    non_causal = select_shared_prefix_backend(4, 100, 40, 4, 256, 4, causal=False)
-    causal_sel = select_shared_prefix_backend(4, 100, 40, 4, 256, 4, causal=True)
-    assert non_causal.split_attn_pairs == pytest.approx(32400.0)
-    assert causal_sel.split_attn_pairs == pytest.approx(24200.0)
+    # and flipping C=64, M=40, K=6 from packed (3.18x) to split (4.16x).
+    non_causal = select_shared_prefix_backend(4, 64, 40, 6, 256, 4, causal=False)
+    causal_sel = select_shared_prefix_backend(4, 64, 40, 6, 256, 4, causal=True)
+    assert non_causal.split_attn_pairs == pytest.approx(29056.0)
+    assert causal_sel.split_attn_pairs == pytest.approx(22208.0)
     assert non_causal.backend == "packed" and causal_sel.backend == "sdpa"
 
 
 def test_select_shared_prefix_backend_triton_budget_degenerate_and_validation() -> None:
-    # Large sequence (C + K*M = 1024 > 768): check Triton eligibility flags and head_dim support.
-    base = dict(batch_size=4, prefix_len=512, branch_len=128, num_branches=4, dim=512, num_heads=8)
+    # Large sequence (C + K*M = 3072 > 2592): check Triton eligibility flags and head_dim support.
+    base = dict(batch_size=4, prefix_len=2048, branch_len=256, num_branches=4, dim=512, num_heads=8)
     for hd in (16, 32, 64, 128):
         sel = select_shared_prefix_backend(
-            4, 512, 128, 4, hd * 4, 4, is_cuda=True, has_triton=True, grad_enabled=False
+            4, 2048, 256, 4, hd * 4, 4, is_cuda=True, has_triton=True, grad_enabled=False
         )
         assert sel.backend == "triton" and sel.reason == "large_seq_triton_zero_expansion"
 
     for bad_hd in (8, 48, 96, 256):
         sel = select_shared_prefix_backend(
-            4, 512, 128, 4, bad_hd * 4, 4, is_cuda=True, has_triton=True, grad_enabled=False
+            4, 2048, 256, 4, bad_hd * 4, 4, is_cuda=True, has_triton=True, grad_enabled=False
         )
         assert sel.backend == "sdpa" and sel.reason == "large_seq_split_sdpa"
 
+    # float64 (bytes_per_elem=8) must reject Triton under both no_grad and tight memory budgets.
+    for bpe in (2, 4):
+        assert select_shared_prefix_backend(
+            **base, is_cuda=True, has_triton=True, grad_enabled=False, bytes_per_elem=bpe
+        ).backend == "triton"
+    fp64_sel = select_shared_prefix_backend(
+        **base, is_cuda=True, has_triton=True, grad_enabled=False, bytes_per_elem=8
+    )
+    assert fp64_sel.backend == "sdpa" and fp64_sel.reason == "large_seq_split_sdpa"
+    fp64_budget = select_shared_prefix_backend(
+        **base,
+        is_cuda=True,
+        has_triton=True,
+        grad_enabled=False,
+        bytes_per_elem=8,
+        memory_budget_bytes=1,
+    )
+    assert fp64_budget.backend == "packed" and fp64_budget.reason == "memory_budget_packed"
+
+    # Under autograd with ample VRAM (kv_expansion < 512 MiB), split SDPA wins over Triton;
+    # at >= 512 MiB KV expansion, Triton wins when has_triton_backward=True.
     assert select_shared_prefix_backend(
         **base, is_cuda=True, has_triton=True, grad_enabled=True, has_triton_backward=False
     ).backend == "sdpa"
     assert select_shared_prefix_backend(
         **base, is_cuda=True, has_triton=True, grad_enabled=True, has_triton_backward=True
-    ).backend == "triton"
+    ).backend == "sdpa"
+
+    below_512m = select_shared_prefix_backend(
+        31, 2048, 256, 4, 512, 8, is_cuda=True, has_triton=True,
+        grad_enabled=True, has_triton_backward=True,
+    )
+    assert below_512m.kv_expansion_bytes == 31 * 16 * 1024 * 1024
+    assert below_512m.backend == "sdpa" and below_512m.reason == "large_seq_split_sdpa"
+
+    at_512m = select_shared_prefix_backend(
+        32, 2048, 256, 4, 512, 8, is_cuda=True, has_triton=True,
+        grad_enabled=True, has_triton_backward=True,
+    )
+    assert at_512m.kv_expansion_bytes == 512 * 1024 * 1024
+    assert at_512m.backend == "triton" and at_512m.reason == "large_seq_triton_zero_expansion"
+
+    assert select_shared_prefix_backend(
+        32, 2048, 256, 4, 512, 8, is_cuda=True, has_triton=True,
+        grad_enabled=True, has_triton_backward=False,
+    ).backend == "sdpa"
+    assert select_shared_prefix_backend(
+        32, 2048, 256, 4, 512, 8, is_cuda=True, has_triton=True,
+        grad_enabled=True, has_triton_backward=True, bytes_per_elem=8,
+    ).backend == "sdpa"
+
     assert select_shared_prefix_backend(
         **base, is_cuda=False, has_triton=True, grad_enabled=False
     ).backend == "sdpa"
@@ -523,8 +571,8 @@ def test_select_shared_prefix_backend_triton_budget_degenerate_and_validation() 
         **base, is_cuda=True, has_triton=False, grad_enabled=False
     ).backend == "sdpa"
 
-    # Memory budget enforcement: kv_expansion_bytes = 2 * 4 * 4 * 512 * 512 * 2 = 16777216.
-    kv_bytes = 2 * 4 * 4 * 512 * 512 * 2
+    # Memory budget enforcement: kv_expansion_bytes = 2 * 4 * 4 * 2048 * 512 * 2 = 67108864.
+    kv_bytes = 2 * 4 * 4 * 2048 * 512 * 2
     at_budget = select_shared_prefix_backend(
         **base, is_cuda=True, has_triton=True, grad_enabled=True, memory_budget_bytes=kv_bytes
     )
@@ -595,6 +643,17 @@ def test_diagnose_training_step_collapse_controls_and_healthy_report() -> None:
     assert "high_nmse" not in const_rep.warnings
     assert "low_rank" not in const_rep.warnings
     assert "low_variance" not in const_rep.warnings
+
+    # 1b. Small-scale varying targets (std=5e-3 -> target_var=2.5e-5 > 1e-8) must NOT trigger
+    # "constant_target" (regression for std vs variance unit mismatch).
+    small_base = torch.randn(32, 3, 16)
+    small_base = small_base - small_base.mean(dim=0, keepdim=True)
+    small_target = small_base / small_base.std(dim=0, unbiased=False, keepdim=True) * 5e-3
+    small_pred = small_target + 1e-4 * torch.randn_like(small_target)
+    small_rep = diagnose_training_step(healthy_emb, pred=small_pred, target=small_target)
+    assert small_rep.target_var == pytest.approx(2.5e-5, rel=1e-4)
+    assert small_rep.nmse is not None and not math.isnan(small_rep.nmse)
+    assert "constant_target" not in small_rep.warnings
 
     # 2. Constant embeddings trigger both "low_rank" and "low_variance".
     zero_var_rep = diagnose_training_step(torch.full((32, 8), 3.0))

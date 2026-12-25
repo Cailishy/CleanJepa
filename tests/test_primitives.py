@@ -322,22 +322,23 @@ def test_execute_branch_transformer_packed_vs_sdpa_and_auto_dispatch() -> None:
     )
     assert (
         _resolve_shared_prefix_backend(
-            "auto", batch_size=4, prefix_len=512, num_branches=4, branch_len=64,
+            "auto", batch_size=4, prefix_len=1568, num_branches=4, branch_len=256,
             dim=256, num_heads=4, is_cuda=False,
         )
         == "packed"
     )
-    # High cross-branch overhead ratio (2.57x > 2.5x) switches off packed even at C + KM = 768.
+    # High cross-branch overhead ratio (4.17x > 4.0x) switches off packed even at C + KM = 1280.
     assert (
         _resolve_shared_prefix_backend(
-            "auto", batch_size=4, prefix_len=256, num_branches=8, branch_len=64,
+            "auto", batch_size=4, prefix_len=256, num_branches=16, branch_len=64,
             dim=256, num_heads=4, is_cuda=False,
         )
         == "sdpa"
     )
+    # Sequence length C + KM = 3072 > 2592 switches off packed even with modest overhead ratio.
     assert (
         _resolve_shared_prefix_backend(
-            "auto", batch_size=4, prefix_len=256, num_branches=16, branch_len=64,
+            "auto", batch_size=4, prefix_len=2048, num_branches=4, branch_len=256,
             dim=256, num_heads=4, is_cuda=False,
         )
         == "sdpa"

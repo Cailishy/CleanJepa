@@ -727,6 +727,7 @@ def wrap_distributed(
     mp_dtype: torch.dtype | None = None,
     grad_checkpointing: bool = False,
     find_unused_parameters: bool = False,
+    static_graph: bool = False,
     fp8: bool = False,
     fp8_recipe: str = "tensorwise",
 ) -> nn.Module:
@@ -740,6 +741,8 @@ def wrap_distributed(
         mp_dtype: Optional mixed-precision compute dtype for FSDP2 (`torch.bfloat16`, etc.).
         grad_checkpointing: Apply `apply_activation_checkpointing` to Transformer blocks first.
         find_unused_parameters: Passed to `DistributedDataParallel` when `strategy == "ddp"`.
+        static_graph: Passed to `DistributedDataParallel` when `strategy == "ddp"` (required when
+            a module is invoked multiple times per backward pass with a fixed graph structure).
         fp8: Convert eligible `nn.Linear` layers with `apply_fp8` (requires optional `torchao`).
         fp8_recipe: `torchao.float8` scaling recipe when `fp8=True`.
 
@@ -774,6 +777,7 @@ def wrap_distributed(
         model,
         device_ids=device_ids,
         find_unused_parameters=find_unused_parameters,
+        static_graph=static_graph,
     )
 
 

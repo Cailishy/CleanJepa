@@ -316,22 +316,48 @@ def gradient_norms(modules: Mapping[str, nn.Module]) -> dict[str, float]:
         Dictionary with one float L2 norm per module plus `"total"` (deduplicated across shared
         parameters). Modules with no gradients report `0.0`.
     """
-    out: dict[str, float] = {}
     all_seen: dict[int, torch.Tensor] = {}
+    per_module: list[tuple[str, list[torch.Tensor]]] = []
     for name, module in modules.items():
-        sq_sum = 0.0
+        mod_norms: list[torch.Tensor] = []
         seen: set[int] = set()
         for param in module.parameters():
             pid = id(param)
             if pid in seen or param.grad is None:
                 continue
             seen.add(pid)
-            g = param.grad.detach().float()
-            sq_sum += float(g.square().sum().item())
-            all_seen.setdefault(pid, g)
-        out[name] = sq_sum**0.5
-    total_sq = sum(float(g.square().sum().item()) for g in all_seen.values())
-    out["total"] = total_sq**0.5
+            sq_norm = all_seen.get(pid)
+            if sq_norm is None:
+                g = param.grad
+                grad_tensor = g.full_tensor() if hasattr(g, "full_tensor") else g
+                sq_norm = grad_tensor.detach().float().square().sum()
+                all_seen[pid] = sq_norm
+            mod_norms.append(sq_norm)
+        per_module.append((name, mod_norms))
+
+    if not all_seen:
+        out = {name: 0.0 for name, _ in per_module}
+        out["total"] = 0.0
+        return out
+
+    ref_device = next(iter(all_seen.values())).device
+    zero = torch.zeros((), device=ref_device, dtype=torch.float32)
+
+    def _sum_scalars(tensors: list[torch.Tensor]) -> torch.Tensor:
+        if not tensors:
+            return zero
+        items = [t if t.device == ref_device else t.to(ref_device) for t in tensors]
+        return items[0] if len(items) == 1 else torch.stack(items).sum()
+
+    totals = [_sum_scalars(mod_norms) for _, mod_norms in per_module]
+    totals.append(_sum_scalars(list(all_seen.values())))
+    sq_values = torch.stack(totals).tolist()
+
+    out = {
+        name: math.sqrt(sq_val)
+        for (name, _), sq_val in zip(per_module, sq_values[:-1], strict=True)
+    }
+    out["total"] = math.sqrt(sq_values[-1])
     return out
 
 
@@ -404,7 +430,7 @@ def diagnose_training_step(
             `limiting_stage()`.
         rank_collapse_threshold: Emit `"low_rank"` when `effective_rank` falls below this value.
         var_collapse_threshold: Emit `"low_variance"` when `emb_std` falls below this value, and
-            `"constant_target"` when `target_var` is at or below this value.
+            `"constant_target"` when `target_var` is at or below `var_collapse_threshold ** 2`.
         grad_vanish_threshold: Emit `"vanishing_grad"` when total gradient norm falls below this.
 
     Returns:
@@ -460,7 +486,7 @@ def diagnose_training_step(
     if emb_std < var_collapse_threshold:
         warnings.append("low_variance")
     if target_var is not None and (
-        target_var <= var_collapse_threshold or (nmse is not None and math.isnan(nmse))
+        target_var <= var_collapse_threshold**2 or (nmse is not None and math.isnan(nmse))
     ):
         warnings.append("constant_target")
     if grads is not None and grads.get("total", 0.0) < grad_vanish_threshold:

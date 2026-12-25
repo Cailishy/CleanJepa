@@ -15,6 +15,7 @@ masking:
   num_global_views: 2
   num_local_views: 6
   extra:
+    local_size: 96
     global_scale: [0.4, 1.0]
     local_scale: [0.05, 0.4]
     hflip_prob: 0.5
@@ -28,6 +29,8 @@ objective:
     use_projector: true
     proj_dim: 2048
     proj_hidden_dim: 2048
+    use_bn: false
+    cosine_out: true
     teacher_temp: 0.04
     student_temp: 0.1
     center_momentum: 0.9

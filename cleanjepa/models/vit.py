@@ -233,7 +233,8 @@ class ViTEncoder(nn.Module):
     """Standard ViT encoder supporting CLS or spatial patch token outputs.
 
     Args:
-        img_size: Input image height/width (square).
+        img_size: Reference input image height/width (square). Other patch-divisible `(H, W)`
+            resolutions bicubic-interpolate the 2D patch position embeddings at runtime.
         patch_size: Patch size (must divide img_size).
         in_chans: Number of input channels (default 3).
         embed_dim: Token embedding dimension (192 for ViT-Tiny, 384 for ViT-Small).
@@ -322,6 +323,24 @@ class ViTEncoder(nn.Module):
         if self.register_tokens is not None:
             nn.init.normal_(self.register_tokens, std=1e-6)
 
+    def _interpolate_pos_embed(self, h_grid: int, w_grid: int) -> torch.Tensor:
+        """Return patch position embeddings for a `(h_grid, w_grid)` spatial patch grid."""
+        patch_pos = self.pos_embed[:, self.num_prefix :]  # (1, G * G, D)
+        if h_grid == self.grid_size and w_grid == self.grid_size:
+            return patch_pos
+        g = self.grid_size
+        pos_2d = (
+            patch_pos.reshape(1, g, g, self.embed_dim).permute(0, 3, 1, 2).float()
+        )  # (1, D, G, G)
+        interp = F.interpolate(
+            pos_2d, size=(h_grid, w_grid), mode="bicubic", align_corners=False
+        )  # (1, D, h_grid, w_grid)
+        return (
+            interp.permute(0, 2, 3, 1)
+            .reshape(1, h_grid * w_grid, self.embed_dim)
+            .to(dtype=patch_pos.dtype)
+        )
+
     def forward(
         self,
         pixels: torch.Tensor,
@@ -333,16 +352,23 @@ class ViTEncoder(nn.Module):
         """Encode images of shape (B, C, H, W).
 
         Args:
-            pixels: (B, C, H, W) tensor.
+            pixels: (B, C, H, W) tensor with positive `H` and `W` divisible by `patch_size`.
             mask_indices: Optional (B, M) indices of patch tokens to keep (for I-JEPA context).
             return_tokens: "cls" -> (B, D), "patches" -> (B, N, D), "all" -> (B, num_prefix + N, D).
                 Register tokens are never returned; with `mask_indices`, `N` is `M`.
             pool: Spatial avg-pooling factor applied to patches when return_tokens == "patches".
             n_last_blocks: Concatenate the last k normalized blocks, widening D to k * D.
         """
+        H, W = pixels.shape[-2:]
+        if H <= 0 or W <= 0 or H % self.patch_size != 0 or W % self.patch_size != 0:
+            raise ValueError(
+                f"Input spatial size {(H, W)} must be positive and divisible by "
+                f"patch_size {self.patch_size}"
+            )
         B = pixels.size(0)
         patches = self.patch_embed(pixels).flatten(2).transpose(1, 2)  # (B, N, D)
-        patches = patches + self.pos_embed[:, self.num_prefix :]
+        patch_pos = self._interpolate_pos_embed(H // self.patch_size, W // self.patch_size)
+        patches = patches + patch_pos
         if return_tokens == "cls" and not self.use_cls_token:
             raise ValueError('return_tokens="cls" needs use_cls_token=True')
 

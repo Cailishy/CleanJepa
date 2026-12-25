@@ -495,7 +495,7 @@ def test_equivalence_preserves_grads_and_distinguishes_unused_from_zero() -> Non
         assert branch.item() == pytest.approx(expected)
 
 
-def test_analyze_reuse_masked_multiview_and_causal_graphs() -> None:
+def test_analyze_reuse_masked_multiview_and_causal_graphs(monkeypatch: pytest.MonkeyPatch) -> None:
     B, C, M, K = 2, 4, 2, 3
     ctx_idx = torch.arange(B * C).reshape(B, C)
     ctx_long = torch.arange(B * (C + 2)).reshape(B, C + 2)
@@ -512,9 +512,9 @@ def test_analyze_reuse_masked_multiview_and_causal_graphs() -> None:
     ]
     ijepa_reuse = analyze_reuse(ijepa_rels)
     assert isinstance(ijepa_reuse, ReusePlan)
+    assert not hasattr(ijepa_reuse, "no_grad_nodes")
     assert ijepa_reuse.encode_order == ("ctx", "tgt")
     assert ijepa_reuse.grad_nodes == frozenset({"ctx"})
-    assert ijepa_reuse.no_grad_nodes == frozenset({"tgt"})
     assert ijepa_reuse.projection_groups == (("ijepa_0", "ijepa_1", "ijepa_2"),)
     assert len(ijepa_reuse.execution_plans) == 1
     assert ijepa_reuse.execution_plans[0].strategy == "folded_batch"
@@ -538,10 +538,15 @@ def test_analyze_reuse_masked_multiview_and_causal_graphs() -> None:
     vjepa_reuse = analyze_reuse(PredictionGraph(tuple(vjepa_rels)))
     assert vjepa_reuse.encode_order == ("video", "teacher")
     assert vjepa_reuse.grad_nodes == frozenset({"video"})
-    assert vjepa_reuse.no_grad_nodes == frozenset({"teacher"})
     assert vjepa_reuse.projection_groups == (("short_0", "short_1", "long_0", "long_1"),)
     assert [p.strategy for p in vjepa_reuse.execution_plans] == ["shared_prefix", "shared_prefix"]
     assert all(p.can_share_prefix for p in vjepa_reuse.execution_plans)
+
+    vjepa_no_plans = analyze_reuse(vjepa_rels, include_plans=False)
+    assert vjepa_no_plans.encode_order == vjepa_reuse.encode_order
+    assert vjepa_no_plans.grad_nodes == vjepa_reuse.grad_nodes
+    assert vjepa_no_plans.projection_groups == vjepa_reuse.projection_groups
+    assert vjepa_no_plans.execution_plans == ()
 
     # Distinct source_indices objects (even with equal values) still share pre-masking projection
     # on "video", but MUST reject transformer prefix sharing in execution_plans.
@@ -568,7 +573,6 @@ def test_analyze_reuse_masked_multiview_and_causal_graphs() -> None:
     lejepa_reuse = analyze_reuse(lejepa_rels)
     assert lejepa_reuse.encode_order == ("v0", "v1", "v2")
     assert lejepa_reuse.grad_nodes == frozenset({"v0", "v1", "v2"})
-    assert lejepa_reuse.no_grad_nodes == frozenset()
     assert lejepa_reuse.projection_groups == (("v0_to_v1", "v0_to_v2"), ("v1_to_v0", "v1_to_v2"))
 
     distill_rels = [
@@ -578,7 +582,6 @@ def test_analyze_reuse_masked_multiview_and_causal_graphs() -> None:
     distill_reuse = analyze_reuse(distill_rels)
     assert distill_reuse.encode_order == ("v0", "teacher_global", "v1")
     assert distill_reuse.grad_nodes == frozenset({"v0", "v1"})
-    assert distill_reuse.no_grad_nodes == frozenset({"teacher_global"})
     assert distill_reuse.projection_groups == (("s0_to_t",), ("s1_to_t",))
 
     # 4. Causal action-conditioned graph: shared history prefix + stop-grad future target.
@@ -593,7 +596,6 @@ def test_analyze_reuse_masked_multiview_and_causal_graphs() -> None:
     causal_reuse = analyze_reuse(causal_rels)
     assert causal_reuse.encode_order == ("history", "future")
     assert causal_reuse.grad_nodes == frozenset({"history"})
-    assert causal_reuse.no_grad_nodes == frozenset({"future"})
     assert causal_reuse.projection_groups == (("rollout_0", "rollout_1", "rollout_2"),)
     assert len(causal_reuse.execution_plans) == 1
     assert causal_reuse.execution_plans[0].strategy == "shared_prefix"
@@ -601,8 +603,8 @@ def test_analyze_reuse_masked_multiview_and_causal_graphs() -> None:
     assert causal_reuse.execution_plans[0].causal_prefix is True
     assert causal_reuse.execution_plans[0].causal_branches is True
 
-    # encode_once_and_gather consumes analyze_reuse directly: encodes each node once with exact
-    # grad / no_grad placement matching grad_nodes and no_grad_nodes.
+    # encode_once_and_gather consumes analyze_reuse(..., include_plans=False): encodes each node
+    # once with exact grad / no_grad placement without invoking plan_execution.
     grad_flags: dict[str, list[bool]] = {"v0": [], "v1": [], "teacher_global": []}
     lin = nn.Linear(4, 4)
 
@@ -613,11 +615,16 @@ def test_analyze_reuse_masked_multiview_and_causal_graphs() -> None:
 
         return _enc
 
-    out = encode_once_and_gather(
-        {n: _make_enc(n) for n in grad_flags},
-        {n: torch.randn(B, 4) for n in grad_flags},
-        distill_rels,
-    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "cleanjepa.relations.plan_execution",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("plan_execution must not run")),
+        )
+        out = encode_once_and_gather(
+            {n: _make_enc(n) for n in grad_flags},
+            {n: torch.randn(B, 4) for n in grad_flags},
+            distill_rels,
+        )
     assert grad_flags == {"v0": [True], "v1": [True], "teacher_global": [False]}
     assert out["s0_to_t"][0].requires_grad and not out["s0_to_t"][1].requires_grad
     assert out["s1_to_t"][0].requires_grad and not out["s1_to_t"][1].requires_grad
