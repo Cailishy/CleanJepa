@@ -28,6 +28,7 @@ PRETRAIN_RESUME_FREE_KEYS: frozenset[str] = frozenset(
         "resume",
         "save_dir",
         "log_every",
+        "log_diagnostics",
         "eval_every",
         "keep_last",
         "data.path",

@@ -146,6 +146,7 @@ class TrainConfig:
     log_every: int = 50
     eval_every: int = 1
     keep_last: int = 0
+    log_diagnostics: bool = False  # Profile logged image/video steps on the main rank.
 
 
 @dataclass

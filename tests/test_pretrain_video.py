@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from helpers import _load_recipe, _toy_h5
+from helpers import _check_training_diagnostics, _load_recipe, _toy_h5
 
 from cleanjepa import from_pretrained
 from cleanjepa.configs import TrainConfig, load_config
@@ -296,6 +296,7 @@ def test_pretrain_video_exact_resume(tmp_path: Path, preset: str) -> None:
             preset,
             resumed_dir,
             epochs=2,
+            log_diagnostics=True,
             resume=str(full_dir / "epoch_01.pt"),
         )
     )
@@ -627,3 +628,12 @@ def test_pretrain_video_multigroup_projection_reuse() -> None:
         f"loss={check.max_loss_delta}, grad={check.max_grad_delta}"
     )
     assert tubelet_calls == 1
+
+
+def test_pretrain_video_diagnostics(tmp_path: Path) -> None:
+    mod = _load_recipe("pretrain_video")
+
+    def make_args(path: Path, **kw: object) -> list[str]:
+        return _tiny_video_args("vjepa_vit_l.yaml", path, **kw)
+
+    _check_training_diagnostics(mod.main, make_args, tmp_path)
